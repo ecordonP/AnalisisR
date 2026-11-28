@@ -65,6 +65,32 @@ def test_corrige_la_sintaxis_y_calcula_sin_compartir_salida(data):
     assert len(result["scripts"]) == 1
 
 
+def test_consulta_la_ayuda_de_una_funcion_nueva_y_corrige_antes_de_ejecutar(data):
+    _, profile, folder = data
+    backend = Backend([
+        "```r\nstats::shapiro.test(c(1, 2, 3), inventado=TRUE)\n```",
+        "```r\ntabla(data.frame(p=stats::shapiro.test(c(1, 2, 3))$p.value))\n```",
+    ])
+    result = app.converse({"ask": "Comprueba los datos", "profile": profile,
+                           "run_r": True, "share_output": False}, folder, backend)
+    assert len(backend.prompts) == 2
+    assert "stats::shapiro.test [stats " in backend.prompts[1]
+    assert "Arguments:" in backend.prompts[1] and "no admite: inventado" in backend.prompts[1]
+    assert (folder / "analisis_2.R").is_file() and not (folder / "analisis_1.R").exists()
+    assert "Resultado de R" in result["answer"]
+
+
+def test_revision_estatica_conserva_datos_de_paquetes_y_ramas_opcionales(data):
+    rs, _, folder = data
+    code = ('datasets::iris; library(stats); shapiro.test(x); '
+            'if (requireNamespace("paquete.inexistente", quietly=TRUE)) paquete.inexistente::funcion(x)')
+    documented = set()
+    docs, issues = app.engine.check_r_calls(rs, code, documented, folder)
+    assert "stats::shapiro.test" in docs and not issues, (docs, issues)
+    assert "datasets::iris" not in docs
+    assert app.engine.check_r_calls(rs, code, documented, folder) == ("", [])
+
+
 def test_reintentos_de_sintaxis_tienen_limite(data):
     _, profile, folder = data
     backend = Backend(["```r\n" + BAD_CODE + "\n```"] * 3)

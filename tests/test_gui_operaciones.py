@@ -93,18 +93,30 @@ def test_prueba_endpoint_informa_exito_y_error_en_su_pestana(window, error):
     assert "Proveedor:" in text and "URL:" in text and "Modelo configurado:" in text
     if error:
         assert "No se pudo conectar" in text and error in text
+        assert window.model.text() == request["model"]
     else:
         assert "Conexión correcta" in text and "test-model" in text and "8192" in text
+        assert window.model.text() == "test-model"
+        assert "Modelo configurado: test-model" in text
 
 
 def test_modelo_no_listado_se_muestra_como_aviso_y_se_limpia_al_editar(window):
+    window.model.setText("other")
     window.show_probe({"kind": "openai", "host": "https://example.invalid", "model": "other",
                        "available_models": ["model-a", "model-b"], "warning": "Modelo no listado"})
     text = window.probe_result.toPlainText()
     assert "model-a, model-b" in text and "Aviso: Modelo no listado" in text
     assert "Modelo informado por el servidor: No informado" in text
+    assert window.model.text() == "other"
     window.model.setText("new-model")
     assert window.probe_result.toPlainText() == ""
+
+
+def test_un_unico_modelo_anunciado_rellena_el_campo(window):
+    window.model.setText("anterior")
+    window.show_probe({"available_models": ["modelo-unico"]})
+    assert window.endpoint()["model"] == "modelo-unico"
+    assert "Modelo configurado: modelo-unico" in window.probe_result.toPlainText()
 
 
 def test_botones_compactos(window):
@@ -298,6 +310,8 @@ def test_plantillas_se_envian_con_nombres_reales_y_sin_mostrar_el_prompt(window,
 
     def choose(dialog):
         name = window.templates.currentText()
+        if name == "Descriptivos":
+            dialog.findChild(ui.QCheckBox).setChecked(False)
         builder = dialog.findChild(ui.FactorBuilder)
         if builder is not None:
             builder.name.setText("Factor1")
@@ -517,9 +531,81 @@ def test_r_esta_activado_sin_opcion_de_revision(window):
 
     assert window.run_r.isChecked()
     assert window.share.isChecked()
+    assert window.provider.currentText() in window.share.text()
     assert window.tokens.value() == 64000
     assert window.timeout.value() == 300
     assert not any("Revisar R" in check.text() for check in window.findChildren(ui.QCheckBox))
+
+
+def test_cambiar_destino_desactiva_el_envio_de_resultados(window):
+    window.provider.setCurrentIndex(window.provider.findData("openai"))
+    assert not window.share.isChecked()
+    assert window.provider.currentText() in window.share.text()
+    window.provider.setCurrentIndex(window.provider.findData("local"))
+    assert window.share.isChecked()
+    assert window.provider.currentText() in window.share.text()
+    window.host.setText("http://localhost:19800")
+    assert not window.share.isChecked()
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_descriptivos_locales_en_el_chat_y_word(window, monkeypatch, tmp_path, grouped):
+    import analisisr_ui as ui
+
+    if not RSCRIPT:
+        pytest.skip("Requiere Rscript")
+    docx = pytest.importorskip("docx")
+    source = tmp_path / "source.csv"
+    original = "peso,categoría,grupo\n10,01,A\n14,01,A\n18,1,B\n,1,\n"
+    source.write_text(original, encoding="utf-8")
+    profile = app.prepare_data({"data": str(source), "classes": {
+        "peso": "continuous", "categoría": "nominal"}}, window.folder)
+    window.loaded(profile)
+    window.applied_request = window.data_request()
+    window.templates.setCurrentText("Descriptivos")
+    window.show_code.setChecked(True)
+    window.share.setChecked(True)
+
+    def choose(dialog):
+        assert dialog.findChild(ui.QCheckBox).isChecked()
+        variables = dialog.findChild(ui.QListWidget, "variables")
+        variables.item(0).setSelected(True)
+        if grouped:
+            variables.item(1).setSelected(True)
+            dialog.findChild(ui.QComboBox, "grupo").setCurrentIndex(3)
+        dialog.findChild(ui.QDialogButtonBox).accepted.emit()
+        return dialog.result()
+
+    monkeypatch.setattr(ui.QDialog, "exec", choose)
+    window.use_template()
+    request_path = window.folder / f"operacion_{window.job:03d}" / "request.json"
+    request = json.loads(request_path.read_text(encoding="utf-8"))
+    assert request["action"] == "descriptives"
+    assert "backend" not in request and "share_output" not in request
+    monkeypatch.chdir(tmp_path)
+    assert app.worker(request_path.relative_to(tmp_path)) == 0, request_path.with_name("result.json").read_text(
+        encoding="utf-8")
+    window.proc.done.emit(0)
+    assert "Descriptivos en R sin IA" in window.chat.toPlainText()
+    assert "| Total | peso | 3 | 1 | 14 |" in window.history[-1]["content"]
+    if grouped:
+        assert "| Nivel A | peso | 2 | 0 | 12 |" in window.history[-1]["content"]
+        assert "| Grupo ausente | peso | 0 | 1 |" in window.history[-1]["content"]
+        assert "| Total | categoría | 01 | 2 | 50 |" in window.history[-1]["content"]
+        assert "| Total | categoría | 1 | 2 | 50 |" in window.history[-1]["content"]
+    assert "Código R" in window.history[-1]["content"]
+    assert source.read_text(encoding="utf-8") == original
+
+    report_path = tmp_path / "descriptivos.docx"
+    monkeypatch.setattr(ui.QFileDialog, "getSaveFileName", lambda *args: (str(report_path), ""))
+    window.export_word()
+    assert docx.Document(report_path).tables
+
+    window.send_chat("Explica la media")
+    remote_request = json.loads((window.folder / f"operacion_{window.job:03d}" / "request.json")
+                                .read_text(encoding="utf-8"))
+    assert remote_request["history"] == []
+    cerrar(window)
 
 
 @pytest.mark.parametrize("share", [False, True])
@@ -620,6 +706,7 @@ def test_importacion_analisis_sucesivos_word_y_sesion_con_temporales_limpios(win
 
     window.open_data(source)
     complete()
+    window.share.setChecked(True)
     for index in range(2):
         window.question.setPlainText(f"Calcula la media, consulta {index + 1}")
         window.send_chat()
@@ -693,6 +780,19 @@ def test_endpoint_muestra_y_fija_presupuesto_cero(window):
     assert any("presupuesto 0 (fijo)" in label.text() for label in window.findChildren(ui.QLabel))
     window.show_probe({"kind": "local"})
     assert "Razonamiento solicitado: desactivado (presupuesto 0)" in window.probe_result.toPlainText()
+
+
+def test_casilla_de_razonamiento_solo_se_aplica_a_consultas_manuales_locales(window, monkeypatch):
+    calls = []
+    monkeypatch.setattr(window, "start", lambda action, request, callback: calls.append(request))
+    assert window.manual_reasoning.isEnabled() and not window.manual_reasoning.isChecked()
+    window.send_chat("Explica la media")
+    window.manual_reasoning.setChecked(True)
+    window.send_chat("Explica la media")
+    window.send_chat("Calcula la media", "Descriptivos")
+    assert [request["reasoning_budget"] for request in calls] == [0, 64000, 0]
+    window.provider.setCurrentIndex(window.provider.findData("openai"))
+    assert not window.manual_reasoning.isEnabled() and not window.manual_reasoning.isChecked()
 
 
 def test_guardar_rechaza_modelo_con_razonamiento_obligatorio(window, monkeypatch):

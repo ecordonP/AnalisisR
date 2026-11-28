@@ -196,6 +196,34 @@ def _math_text(source: str) -> str:
     return "".join(out)
 
 
+REFERENCES_HEADING = re.compile(
+    r"^[ \t]*(?:#{1,6}[ \t]+)?(?:\*\*|__)?Referencias(?:\*\*|__)?(?:[ \t]*:(?:\*\*|__)?[ \t]*(.*))?[ \t]*\r?$",
+    re.I | re.M,
+)
+REFERENCE_BREAK = re.compile(
+    r"([.!?]|https?://\S+)[ \t]+(?=(?:[A-ZÀ-ÖØ-Þ][\w’'-]+,[ \t]+[A-Z]\.|R Core Team\b))"
+)
+
+
+def reference_paragraphs(md: str) -> str:
+    """Normaliza las referencias en texto Markdown, fuera de bloques de código."""
+    parts = re.split(r"(?m)(?=^ {0,3}#{1,6}[ \t]+)", md)
+    for index, part in enumerate(parts):
+        heading = REFERENCES_HEADING.search(part)
+        if not heading:
+            continue
+        references = ((heading[1] or "") + "\n" + part[heading.end():]).strip()
+        if not references:
+            continue
+        paragraphs = []
+        for line in references.splitlines():
+            entry = re.sub(r"^[ \t]*(?:[-*+]|\d+[.)])[ \t]+", "", line).strip()
+            if entry:
+                paragraphs.append(REFERENCE_BREAK.sub(r"\1\n\n", entry))
+        parts[index] = part[:heading.start()] + "### Referencias\n\n" + "\n\n".join(paragraphs) + "\n\n"
+    return "".join(parts)
+
+
 def readable_math(md: str) -> str:
     """Prepara fórmulas para Markdown; conserva código, importes y fórmulas desconocidas."""
     pattern = re.compile(
@@ -224,13 +252,13 @@ def readable_math(md: str) -> str:
             if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
                 fence = None
         elif marker:
-            out.append(pattern.sub(replace, "".join(pending)))
+            out.append(pattern.sub(replace, reference_paragraphs("".join(pending))))
             pending = []
             out.append(line)
             fence = marker[1]
         else:
             pending.append(line)
-    out.append(pattern.sub(replace, "".join(pending)))
+    out.append(pattern.sub(replace, reference_paragraphs("".join(pending))))
     return "".join(out)
 
 

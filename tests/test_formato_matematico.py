@@ -6,6 +6,17 @@ import pytest
 import analisisr_docx as documents
 
 
+def test_referencias_quedan_en_parrafos_y_el_codigo_permanece_literal():
+    source = ("### Referencias\nCohen, J. (1988). Statistical power. "
+              "Lakens, D. (2013). Effect sizes.\n"
+              "- R Core Team (2026). R.\n\n### Código R\n\n"
+              "```r\n### Referencias\nx <- 1\n```\n")
+    formatted = documents.readable_math(source)
+    assert "Statistical power.\n\nLakens" in formatted
+    assert "Effect sizes.\n\nR Core Team" in formatted
+    assert formatted.endswith("```r\n### Referencias\nx <- 1\n```\n")
+
+
 EXAMPLE = r"Hipótesis: $H_0: \mu_{SEXO=0} = \mu_{SEXO=1}$ vs $H_1: \mu_{SEXO=0} \neq \mu_{SEXO=1}$."
 EXPECTED = "Hipótesis: H₀: μ(SEXO=0) = μ(SEXO=1) vs H₁: μ(SEXO=0) ≠ μ(SEXO=1)."
 

@@ -19,6 +19,7 @@ import analisisr_secrets as secrets
 from analisisr_session import SessionWorkspace, configure_temporaries, temporary_file, replace_file
 
 VERSION = "1.0"
+MANUAL_REASONING_BUDGET = 64000
 ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 RESULT_FORMAT = "Presentar los resultados obtenidos con formato de tabla de Word: tablas Markdown con encabezados y separadores, sin bloques de consola para los resultados."
 MARKDOWN_TABLE = re.compile(r"^\|[^\n]*\|[ \t]*\n\|(?:[ \t]*:?-{3,}:?[ \t]*\|)+[ \t]*$", re.M)
@@ -940,7 +941,8 @@ TEMPLATES.update({
         "la imputación: convergencia entre cadenas, número de valores imputados por variable, y "
         "comparación de la distribución de los valores observados e imputados en tablas de "
         "descriptivos; señala imputaciones fuera del rango plausible o categorías vacías. Si se pide "
-        "un análisis sobre los datos imputados, ajústalo con mice::with y combina los resultados con "
+        "un análisis sobre los datos imputados, ajústalo con base::with sobre el objeto mids "
+        "(R aplica el método de mice) y combina los resultados con "
         "mice::pool según las reglas de Rubin, presentando estimación agrupada, error estándar, IC "
         "del 95 %, grados de libertad, fracción de información ausente e incremento relativo de "
         "varianza, y compáralos con los de casos completos como análisis de sensibilidad. No "
@@ -1399,8 +1401,8 @@ REFERENCIAS = {
 }
 CITAS = (
     " Cierra siempre la respuesta con una sección final titulada Referencias, después de la "
-    "interpretación, con la lista de obras que figura a continuación, copiadas tal cual, una por "
-    "línea de lista y ordenadas alfabéticamente. Cita en el texto, con autor y año, las que "
+    "interpretación, con las obras que figuran a continuación copiadas tal cual y ordenadas "
+    "alfabéticamente. Escribe cada referencia en un párrafo separado por una línea en blanco. Cita en el texto, con autor y año, las que "
     "respalden cada decisión metodológica que tomes, por ejemplo el criterio de un índice de "
     "ajuste, la elección de un estimador o la lectura de un tamaño del efecto. No añadas ninguna "
     "obra que no esté en la lista, no inventes autores, años, páginas ni DOI, y no cites de "
@@ -1602,8 +1604,11 @@ def make_backend(request: dict) -> engine.Backend:
     kind = request["backend"]
     if kind == "none" or kind not in engine.PROVIDERS:
         raise ValueError("Selecciona un backend de IA activo.")
+    budget = (MANUAL_REASONING_BUDGET
+              if kind == "local" and request.get("action") == "chat" and not request.get("plantilla")
+              and request.get("reasoning_budget") == MANUAL_REASONING_BUDGET else 0)
     backend = engine.Backend(kind, request["host"], request["model"],
-                             request.get("max_tokens", 64000), 0, 0.2,
+                             request.get("max_tokens", 64000), budget, 0.2,
                              request.get("timeout", 300))
     backend._no_reasoning_options()
     return backend
@@ -1624,6 +1629,77 @@ def format_r_output(output: str, ok: bool) -> str:
     lines = [re.sub(r"([\\`*_{}\[\]()#+.!<>|~-])", r"\\\1", line)
              for line in output.splitlines() if line.strip()]
     return "| Resultado |\n| --- |\n" + "\n".join("| " + line + " |" for line in lines)
+
+
+def local_descriptives(request: dict, folder: Path) -> dict:
+    profile = request["profile"]
+    columns = {col["column"]: (index, col["class"])
+               for index, col in enumerate(profile["columns"], 1)}
+    variables = request["variables"]
+    group = request.get("group")
+    if (not isinstance(variables, list) or not variables
+            or any(not isinstance(name, str) or name not in columns for name in variables)
+            or len(set(variables)) != len(variables)
+            or (group is not None and (not isinstance(group, str)
+                                       or group not in columns or group in variables))):
+        raise ValueError("Selecciona variables válidas y una variable de agrupación distinta.")
+
+    indices = ", ".join(str(columns[name][0]) for name in variables)
+    categorical = ", ".join(str(i) for i, name in enumerate(variables, 1)
+                            if columns[name][1] in {"binary", "nominal", "ordinal", "categorical", "factor"})
+    noncontinuous = ", ".join(str(i) for i, name in enumerate(variables, 1)
+                              if columns[name][1] != "continuous")
+    group_index = columns[group][0] if group is not None else 0
+    used_columns = variables + ([group] if group is not None else [])
+    text_columns = tuple(columns[name][0] for name in used_columns if columns[name][1] != "continuous")
+    code = rf"""
+if (.Platform$OS.type == "windows")
+  invisible(Sys.setlocale("LC_CTYPE", ".UTF-8"))
+variables <- dat[, c({indices}), drop=FALSE]
+no_continuas <- as.integer(c({noncontinuous}))
+categoricas <- as.integer(c({categorical}))
+resumir <- function(filas, grupo) {{
+  datos_grupo <- variables[filas, , drop=FALSE]
+  resumen <- descriptivos(datos_grupo)
+  con_datos <- no_continuas[colSums(!is.na(datos_grupo[no_continuas])) > 0]
+  resumen$Observaciones[con_datos] <- rep("Variable no continua", length(con_datos))
+  tabla(data.frame(Grupo=grupo, resumen, check.names=FALSE))
+  frecuencias <- lapply(names(datos_grupo[categoricas]), function(nombre) {{
+    recuento <- table(datos_grupo[[nombre]])
+    if (!length(recuento)) return(NULL)
+    data.frame(Grupo=grupo, Variable=nombre, Categoria=names(recuento),
+      Frecuencia=as.integer(recuento), Porcentaje=round(100 * as.numeric(recuento) / sum(recuento), 2))
+  }})
+  frecuencias <- do.call(rbind, frecuencias)
+  if (!is.null(frecuencias)) {{
+    names(frecuencias)[3] <- "Categor\u00eda"
+    cat("\nPorcentajes sobre valores v\u00e1lidos.\n\n")
+    tabla(frecuencias)
+  }}
+}}
+
+resumir(seq_len(nrow(dat)), "Total")
+if ({group_index} > 0L) {{
+  grupo <- dat[[{group_index}]]
+  for (nivel in unique(grupo[!is.na(grupo)])) {{
+    cat("\n")
+    resumir(which(!is.na(grupo) & grupo == nivel), paste("Nivel", nivel))
+  }}
+  if (anyNA(grupo)) {{
+    cat("\n")
+    resumir(which(is.na(grupo)), "Grupo ausente")
+  }}
+}}
+"""
+    script = folder / "descriptivos.R"
+    script.write_text(engine.chat_r_script(code, profile, text_columns=text_columns), encoding="utf-8")
+    engine.log("PASO: Calculando descriptivos en R")
+    ok, output = engine.chat_run_r(code, profile, engine.find_rscript(),
+                                   timeout=request.get("timeout", 300), temp_dir=folder, text_columns=text_columns)
+    (folder / "salida_1.txt").write_text(output, encoding="utf-8")
+    title = "Descriptivos en R" if ok else "La ejecución R falló"
+    return {"answer": "### " + title + "\n\n" + format_r_output(output, ok),
+            "scripts": [str(script)]}
 
 
 def converse(request: dict, folder: Path, backend=None) -> dict:
@@ -1664,27 +1740,35 @@ def converse(request: dict, folder: Path, backend=None) -> dict:
         obras = bibliografia_para(request["ask"])
         if obras:
             context.append("BIBLIOGRAFÍA DE ESTA CONSULTA." + CITAS + " ".join(obras))
-    # Las firmas se leen del R del usuario en cada consulta: una actualización de paquete
-    # cambia los argumentos y una regla escrita a mano se quedaría obsoleta sin avisar.
+    documented = set()
+    # La ayuda y las firmas proceden del R que ejecutará el análisis.
     if enabled and rs:
         objetivo = funciones_a_documentar(request["ask"])
+        if not objetivo and not request.get("plantilla"):
+            ask = request["ask"].casefold()
+            procedure = max((name for name in TEMPLATES if re.search(r"(?<!\w)" + re.escape(name.casefold()) + r"(?!\w)", ask)),
+                            key=len, default=None)
+            if procedure:
+                objetivo = funciones_a_documentar(TEMPLATES[procedure])
         if objetivo:
             # Los paquetes se nombran todos: con la lista recortada no se veía si una
             # biblioteca pedida en la consulta se había comprobado o no.
             paquetes = list(dict.fromkeys(f.split("::")[0] for f in objetivo))
-            engine.log(f"PASO: Consultando en R la firma real de {len(objetivo)} funciones de "
+            engine.log(f"PASO: Consultando en R la firma real y la ayuda resumida de {len(objetivo)} funciones de "
                        + ", ".join(paquetes))
             firmas = engine.function_signatures(rs, objetivo, temp_dir=folder)
             if firmas:
+                documented.update(objetivo[:engine.FIRMAS_MAX])
                 context.append(
-                    "FIRMAS REALES DE LAS FUNCIONES EN EL R DE ESTE EQUIPO, leídas con args() "
-                    "al empezar esta consulta. Son la verdad sobre las versiones instaladas: "
+                    "FIRMAS REALES Y AYUDA RESUMIDA DE LAS FUNCIONES DEL R DE ESTE EQUIPO. "
+                    "Consulta el uso, los argumentos y los detalles de la versión instalada: "
                     "usa exactamente estos argumentos y no inventes ninguno que no aparezca, "
                     "aunque lo recuerdes de otra versión del paquete.\n" + firmas)
     context.append("FORMATO OBLIGATORIO: " + RESULT_FORMAT)
     scripts = []
     last_ok, last_output = False, ""
     last_syntax_error = None
+    last_api_error = None
     r_attempts, syntax_errors, help_rounds = 0, 0, 0
     fence_asked = False
     calculated = []
@@ -1698,6 +1782,8 @@ def converse(request: dict, folder: Path, backend=None) -> dict:
             answer += "\n\n### Último error de R\n\n" + format_r_output(last_output, False)
         if last_syntax_error and last_syntax_error not in answer:
             answer += "\n\nEl último bloque R no se ejecutó por un error de sintaxis.\n\n```text\n" + last_syntax_error + "\n```"
+        if last_api_error:
+            answer += "\n\nEl último bloque R no se ejecutó por incompatibilidades con la API instalada:\n\n" + last_api_error
         return {"answer": answer, "scripts": scripts}
 
     def incomplete(reason):
@@ -1723,6 +1809,8 @@ def converse(request: dict, folder: Path, backend=None) -> dict:
                    + f"; {sum(len(c) for c in context)} caracteres de contexto")
         inicio = _time.perf_counter()
         response = engine.strip_think(backend.chat(system, "\n\n".join(context)))
+        if attempt == 1 and getattr(backend, "rb", 0) == MANUAL_REASONING_BUDGET:
+            backend.rb = 0
         engine.log(f"PASO: Respuesta recibida en {_time.perf_counter() - inicio:.1f} s "
                    f"({len(response)} caracteres); analizando lo que pide")
         if backend.last_truncated:
@@ -1759,6 +1847,20 @@ def converse(request: dict, folder: Path, backend=None) -> dict:
         if not profile or not rs:
             return {"answer": "No se ejecutó R: carga datos y comprueba que Rscript está instalado.\n\n"
                               + response, "scripts": scripts}
+        if not engine.chat_r_guard(code):
+            docs, issues = engine.check_r_calls(rs, code, documented, folder)
+            if docs:
+                engine.log("PASO: Consultada la ayuda de funciones nuevas antes de ejecutar R")
+                context.append("AYUDA RESUMIDA DE FUNCIONES NUEVAS EN R:\n" + docs)
+            if issues:
+                last_api_error = "\n".join("- " + issue for issue in issues)
+                if help_rounds >= 3:
+                    return incomplete("Se alcanzó el límite de revisiones de la API de R.")
+                help_rounds += 1
+                context.extend(["ASISTENTE:\n" + code, "El bloque aún no se ha ejecutado. Corrige estas "
+                                "incompatibilidades usando la documentación de R y devuelve un bloque R:\n" + last_api_error])
+                continue
+        last_api_error = None
         r_attempts += 1
         script = folder / f"analisis_{attempt}.R"
         script.write_text(engine.chat_r_script(code, profile), encoding="utf-8")
@@ -1767,7 +1869,8 @@ def converse(request: dict, folder: Path, backend=None) -> dict:
         try:
             ok, output = engine.chat_run_r(code, profile, rs, timeout=request.get("timeout", 300), temp_dir=folder)
             engine.log(f"PASO: R terminó en {_time.perf_counter() - inicio:.1f} s; "
-                       + ("enviando sus resultados para interpretarlos" if ok
+                       + ("la salida permanece local" if not request.get("share_output", False)
+                          else "enviando sus resultados para interpretarlos" if ok
                           # Sin el motivo en el registro, un bloque rechazado es indiagnosticable:
                           # la carpeta de la operación se borra al terminar la sesión.
                           else "devolviendo el error para que lo corrija: "
@@ -1819,6 +1922,7 @@ def converse(request: dict, folder: Path, backend=None) -> dict:
 
 
 def worker(request_path: Path) -> int:
+    request_path = request_path.resolve()
     folder = request_path.parent
     try:
         request = json.loads(request_path.read_text(encoding="utf-8"))
@@ -1849,6 +1953,8 @@ def worker(request_path: Path) -> int:
             result = make_backend(request).probe()
             if result.get("error"):
                 raise RuntimeError(result["error"])
+        elif action == "descriptives":
+            result = local_descriptives(request, folder)
         elif action == "chat":
             with engine.RunLock(request["backend"], request["host"]):
                 result = converse(request, folder)
@@ -2069,7 +2175,7 @@ def create_window():
                                   ("Modelo", self.model), ("API key", self.key),
                                   ("Máx. tokens", self.tokens), ("Tiempo por operación", self.timeout)):
                 form.addRow(label, widget)
-            form.addRow("Razonamiento", ui.QLabel("Desactivado · presupuesto 0 (fijo)"))
+            form.addRow("Razonamiento en la prueba", ui.QLabel("Desactivado · presupuesto 0 (fijo)"))
             save = ui.QPushButton("Guardar endpoint y clave cifrada")
             save.clicked.connect(self.save_endpoint)
             probe = ui.QPushButton("Probar conexión")
@@ -2127,13 +2233,17 @@ def create_window():
                                  "operaciones de AnalizaR Desktop no es un aislamiento de seguridad.")
             self.show_code = ui.QCheckBox("Mostrar código R")
             self.show_code.setToolTip("Añade al final de la respuesta el último script R ejecutado.")
-            self.share = ui.QCheckBox("Permitir enviar la salida R al endpoint para interpretarla (puede contener datos)")
-            self.share.setChecked(True)
-            self.share.setToolTip("Marcada por defecto. Si está activa, las salidas de R se envían "
-                                  "al endpoint seleccionado. Desmárcala para mantenerlas locales.")
+            budget_label = f"{MANUAL_REASONING_BUDGET:,}".replace(",", ".")
+            self.manual_reasoning = ui.QCheckBox(f"Razonamiento manual (máx. {budget_label} tokens)")
+            self.manual_reasoning.setToolTip("Disponible con Local (llama-server). Aplica a la primera llamada "
+                                             "de cada consulta escrita a mano.")
+            self.share = ui.QCheckBox()
+            self.share.setToolTip("Si la activas, el proveedor recibe la salida de R, que puede contener datos.")
+            self.host.textChanged.connect(lambda: self.share.setChecked(False))
             execution = ui.QHBoxLayout()
             execution.addWidget(self.run_r)
             execution.addWidget(self.show_code)
+            execution.addWidget(self.manual_reasoning)
             execution.addStretch()
             layout.addLayout(execution)
             layout.addWidget(self.share)
@@ -2246,9 +2356,13 @@ def create_window():
             dialog.setWindowTitle("Preparar consulta: " + name)
             dialog.resize(560, 400)
             form = ui.QFormLayout(dialog)
-            explanation = ui.QLabel("Elige las variables de tus datos. La consulta se preparará con sus nombres reales.")
+            explanation = ui.QLabel("Elige las variables de tus datos.")
             explanation.setWordWrap(True)
             form.addRow(explanation)
+            if name == "Descriptivos":
+                local = ui.QCheckBox("Ejecutar en R sin IA")
+                local.setChecked(True)
+                form.addRow(local)
             widgets = {}
             for field in fields:
                 if field in opciones:
@@ -2344,6 +2458,15 @@ def create_window():
             buttons.rejected.connect(dialog.reject)
             form.addRow(buttons)
             if dialog.exec() == ui.QDialog.Accepted:
+                if name == "Descriptivos" and local.isChecked():
+                    label = "Descriptivos en R sin IA"
+                    request = {"profile": self.profile, "variables": selections["variables"],
+                               "group": next(iter(selections["grupo"]), None), "timeout": self.timeout.value()}
+                    show_code = self.show_code.isChecked()
+                    ui.render_chat(self.chat, "Tú", label)
+                    self.start("descriptives", request, lambda result: self.answered(
+                        label, result, show_code, local=True))
+                    return
                 if name == "Descriptivos" and not selections["grupo"]:
                     text = text.replace(" por [grupo]", "")
                 # Un corchete que no sea un campo se deja intacto: antes lanzaba KeyError
@@ -2523,6 +2646,10 @@ def create_window():
             saved = secrets.load().get(kind, {})
             self.host.setText(saved.get("host") or defaults.get("host", ""))
             self.model.setText(saved.get("model") or defaults.get("model") or "")
+            self.share.setText(f"Permitir enviar la salida de R a {self.provider.currentText()}")
+            self.share.setChecked(kind == "local")
+            self.manual_reasoning.setChecked(False)
+            self.manual_reasoning.setEnabled(kind == "local")
             self.key.clear()
             self.clear_chat()
 
@@ -2661,10 +2788,12 @@ def create_window():
                                profile=self.profile,
                                history=[{"role": turn["role"],
                                          "content": turn.get("context", turn["content"])}
-                                        for turn in self.history],
+                                        for turn in self.history if not turn.get("local")],
                                run_r=self.run_r.isChecked(), share_output=self.share.isChecked(),
                                show_code=self.show_code.isChecked(), packages=self.r_diagnosis,
                                plantilla=plantilla or "")
+                if not plantilla and self.manual_reasoning.isChecked() and request["backend"] == "local":
+                    request["reasoning_budget"] = MANUAL_REASONING_BUDGET
                 etiqueta = "Análisis solicitado: " + plantilla if plantilla else request["ask"]
                 ui.render_chat(self.chat, "Tú",
                                "Realizando análisis solicitado… Espere por favor."
@@ -2681,7 +2810,7 @@ def create_window():
             if marca in line:
                 ui.render_step(self.chat, line.split(marca, 1)[1].strip())
 
-        def answered(self, question, result, show_code=False, display=None):
+        def answered(self, question, result, show_code=False, display=None, local=False):
             answer = result["answer"]
             code_displayed = False
             if show_code and result.get("scripts"):
@@ -2692,10 +2821,10 @@ def create_window():
                 except OSError as exc:
                     self.log.appendPlainText(f"No se pudo leer el código R: {exc}")
             self.history.extend([{"role": "user", "content": display or question,
-                                  "context": question},
+                                  "context": question, "local": local},
                                  {"role": "assistant", "content": answer,
                                   "scripts": result.get("scripts", []), "code_displayed": code_displayed,
-                                  "context": result.get("context_answer", result["answer"])}])
+                                  "context": result.get("context_answer", result["answer"]), "local": local}])
             self.chat.clear()
             for turn in self.history:
                 ui.render_chat(self.chat, "Tú" if turn["role"] == "user" else "AnalizaR Desktop",
@@ -2708,18 +2837,23 @@ def create_window():
             error = result.get("error")
             status = "No se pudo conectar" if error else "Conexión correcta"
             kind = result.get("kind") or result.get("backend") or self.provider.currentData()
+            alias = result.get("model_alias")
+            models = result.get("available_models") or []
+            detected = alias or (models[0] if len(models) == 1 else None)
+            if not error and isinstance(detected, str) and detected.strip():
+                self.model.setText(detected.strip())
             lines = [status,
                      f"Proveedor: {engine.provider_defaults(kind)['label']}",
                      f"URL: {result.get('host') or self.host.text()}",
-                     f"Modelo configurado: {result.get('model') or self.model.text() or 'Sin especificar'}",
-                     f"Modelo informado por el servidor: {result.get('model_alias') or 'No informado'}"]
+                     f"Modelo configurado: {self.model.text() or 'Sin especificar'}",
+                     f"Modelo informado por el servidor: {alias or 'No informado'}"]
             lines.append("Razonamiento solicitado: desactivado (presupuesto 0)")
             if error:
                 lines.append(f"Error: {error}")
             if result.get("n_ctx") is not None:
                 lines.append(f"Ventana de contexto: {result['n_ctx']} tokens")
-            if result.get("available_models"):
-                lines.append("Modelos disponibles: " + ", ".join(result["available_models"]))
+            if models:
+                lines.append("Modelos disponibles: " + ", ".join(models))
             if result.get("warning"):
                 lines.append("Aviso: " + result["warning"])
             self.probe_result.setPlainText("\n".join(lines))

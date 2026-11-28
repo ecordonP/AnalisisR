@@ -861,6 +861,8 @@ def dictionary_text(prof: dict, exposure: str = "stats",
         lines.append(f"  {p['column']}: " + ", ".join(bits))
     return "\n".join(lines)
 
+LOCAL_CONTEXT_TOKENS = 131072
+
 PROVIDERS: dict[str, dict] = {
     "local": {
         "label": "Local (llama-server)", "style": "local",
@@ -975,6 +977,9 @@ class Backend:
         if self.rb == 0 and (thinking or isinstance(tokens, (int, float)) and tokens > 0):
             raise RuntimeError("El endpoint ha usado razonamiento pese a solicitar su desactivación. "
                                "Selecciona otro modelo o configura el servidor para desactivarlo.")
+        if self.rb and self.rb > 0 and isinstance(tokens, (int, float)) and tokens > self.rb:
+            raise RuntimeError(f"El servidor informó de {tokens} tokens de razonamiento y superó "
+                               f"el presupuesto de {self.rb}.")
     # -- credenciales -----------------------------------------------------
     def resolved_key(self) -> str | None:
         """Clave en este orden: explicita > variable del proveedor > ANALIZAR_API_KEY.
@@ -1008,10 +1013,16 @@ class Backend:
                     props = json.load(r)
             except Exception:
                 pass
-            return {"kind": "local", "host": self.host, "health": health,
-                    "model_alias": props.get("model_alias"),
-                    "reasoning_budget": self.rb,
-                    "n_ctx": props.get("default_generation_settings", {}).get("n_ctx")}
+            alias = props.get("model_alias")
+            n_ctx = (props.get("default_generation_settings") or {}).get("n_ctx")
+            result = {"kind": "local", "host": self.host, "health": health,
+                      "model_alias": alias,
+                      "available_models": [] if alias else self.modelos_locales(),
+                      "reasoning_budget": self.rb, "n_ctx": n_ctx}
+            if isinstance(n_ctx, int) and 0 < n_ctx < LOCAL_CONTEXT_TOKENS:
+                result["warning"] = (f"El contexto local es inferior al previsto ({LOCAL_CONTEXT_TOKENS} tokens). "
+                                     f"Inicia llama-server con --ctx-size {LOCAL_CONTEXT_TOKENS} --parallel 1.")
+            return result
         except Exception as e:                                    # noqa: BLE001
             return {"kind": "local", "host": self.host, "error": str(e)}
     def chat(self, system: str, user: str) -> str:
@@ -1030,7 +1041,8 @@ class Backend:
         if estilo == "local":
             budget = self.max_tokens or 3000
             ultimo = None
-            for intento in range(3):
+            intentos = 1 if self.rb and self.rb > 0 else 3
+            for intento in range(intentos):
                 try:
                     return self._chat_local(system, user, budget)
                 except urllib.error.HTTPError as e:
@@ -1049,7 +1061,8 @@ class Backend:
                 except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError,
                         urllib.error.URLError, TimeoutError, OSError) as e:
                     ultimo = e
-                    sufijo = "" if intento == 2 else f" reintento {intento + 2}/3 con menos tokens"
+                    sufijo = (f" reintento {intento + 2}/{intentos} con menos tokens"
+                              if intento + 1 < intentos else "")
                     log(f"  backend: corte de conexion ({type(e).__name__}) ->"
                         f"{sufijo or ' sin mas reintentos'}")
                     budget = max(1200, int(budget * 0.6))
@@ -1319,7 +1332,10 @@ class Backend:
             payload["model"] = self.model
         if self.rb is not None:
             payload["reasoning_budget"] = self.rb
+            payload["reasoning_budget_tokens"] = self.rb
         payload.update(self._no_reasoning_options())
+        if self.rb and self.rb > 0:
+            payload["chat_template_kwargs"] = {"enable_thinking": True}
         req = urllib.request.Request(f"{self.host}/v1/chat/completions",
                                      data=json.dumps(payload).encode(),
                                      headers={"Content-Type": "application/json"})
@@ -1332,6 +1348,8 @@ class Backend:
                               bool((m.get("reasoning_content") or "").strip()), m.get("content") or "")
         self.last_finish = j["choices"][0].get("finish_reason")
         self.last_truncated = self.last_finish in ("length", "max_tokens")
+        if self.rb and self.rb > 0:
+            return content
         # Si el código quedó só dentro del razonamiento, se rastrea también ahí.
         return content if (extract_r(content) or not reason) else content + "\n" + reason
     def _chat_gemini(self, system: str, user: str) -> str:
@@ -1600,23 +1618,162 @@ def chat_r_help(rs: str | None, topicos: list[str], temp_dir: Path | None = None
 
 CHAT_SIGN_R = r"""
 topicos <- commandArgs(trailingOnly = TRUE)
+revisar <- length(topicos) >= 2 && topicos[1] == "--revisar"
+revisados <- character()
+bases <- new.env(parent = emptyenv())
+funciones <- new.env(parent = emptyenv())
+
+obtener <- function(topico) {
+  if (!exists(topico, funciones, inherits = FALSE)) {
+    partes <- strsplit(topico, ":{2,3}")[[1]]
+    pkg <- partes[1]
+    fn <- partes[2]
+    valor <- if (!requireNamespace(pkg, quietly = TRUE)) NULL else tryCatch(
+      if (grepl(":::", topico, fixed = TRUE)) get(fn, asNamespace(pkg), inherits = FALSE)
+      else getExportedValue(pkg, fn), error = function(e) NA)
+    assign(topico, valor, funciones)
+  }
+  get(topico, funciones, inherits = FALSE)
+}
+
+if (revisar) {
+  codigo <- tryCatch(parse(file = topicos[2], encoding = "UTF-8", keep.source = TRUE),
+                     error = function(e) NULL)
+  revisados <- topicos[-c(1, 2)]
+  topicos <- character()
+  pd <- utils::getParseData(codigo)
+  if (!is.null(pd)) {
+    # El árbol sintáctico distingue llamadas reales de comentarios y cadenas.
+    desc <- function(id) pd[pd$parent == id, , drop = FALSE]
+    padre <- setNames(pd$parent, pd$id)
+    nombre <- function(t) sub("^(['\"\x60])(.*)\\1$", "\\2", t)
+    spans <- pd[pd$token %in% c("NS_GET", "NS_GET_INT"), , drop = FALSE]
+    package_calls <- pd[pd$token == "SYMBOL_FUNCTION_CALL" &
+                        pd$text %in% c("library", "require"), , drop = FALSE]
+    paquetes <- character()
+    avisar <- function(texto) cat("@@R-API-ERROR@@ ", texto, "\n", sep = "")
+    for (i in seq_len(nrow(package_calls))) {
+      head <- package_calls$parent[i]
+      if (any(desc(head)$token %in% c("NS_GET", "NS_GET_INT"))) {
+        if (!any(desc(head)$token == "SYMBOL_PACKAGE" & desc(head)$text == "base")) next
+      }
+      call <- desc(padre[as.character(head)])
+      index <- which(call$token == "SYMBOL_SUB" & call$text == "package")
+      expr <- if (length(index)) head(which(call$token == "expr" & seq_len(nrow(call)) > index[1]), 1)
+              else head(which(call$token == "expr" & call$id != head), 1)
+      if (!length(expr)) next
+      literal <- desc(call$id[expr])
+      if (nrow(literal) != 1 || !literal$token %in% c("SYMBOL", "STR_CONST")) next
+      if (literal$token == "SYMBOL" && "character.only" %in% call$text) next
+      pkg <- nombre(literal$text)
+      if (!grepl("^[A-Za-z][A-Za-z0-9.]*$", pkg)) next
+      if (requireNamespace(pkg, quietly = TRUE)) paquetes <- c(pkg, paquetes)
+      else avisar(paste("Paquete no instalado:", pkg))
+    }
+    paquetes <- unique(c(paquetes, "stats"))
+    exportadas <- lapply(paquetes, getNamespaceExports)
+    protegido <- function(id, pkg) {
+      repeat {
+        superior <- padre[as.character(id)]
+        if (is.na(superior) || superior == 0L) return(FALSE)
+        node <- desc(superior)
+        expr <- node$id[node$token == "expr"]
+        if (any(node$token == "IF") && length(expr) >= 2L && id == expr[2]) {
+          condicion <- desc(expr[1])
+          argumentos <- condicion$id[condicion$token == "expr"]
+          if (length(argumentos) >= 2L &&
+              any(desc(argumentos[1])$token == "SYMBOL_FUNCTION_CALL" &
+                  desc(argumentos[1])$text == "requireNamespace")) {
+            literal <- desc(argumentos[2])
+            if (nrow(literal) == 1 && literal$token == "STR_CONST" && nombre(literal$text) == pkg)
+              return(TRUE)
+          }
+        }
+        id <- superior
+      }
+    }
+    revisar_llamada <- function(topico, call, omisible) {
+      topicos <<- c(topicos, topico)
+      f <- obtener(topico)
+      if (!is.function(f)) {
+        if (!is.null(f) || !omisible) avisar(paste("Función no disponible:", topico))
+        return(invisible(NULL))
+      }
+      argumentos <- call$text[call$token == "SYMBOL_SUB"]
+      formales <- names(formals(f))
+      if (length(argumentos) && !is.primitive(f) && !("..." %in% formales)) {
+        invalidos <- argumentos[is.na(pmatch(nombre(argumentos), formales, duplicates.ok = TRUE))]
+        if (length(invalidos)) avisar(paste(topico, "no admite:", paste(invalidos, collapse = ", ")))
+      }
+    }
+    for (i in seq_len(nrow(spans))) {
+      head <- spans$parent[i]
+      node <- desc(head)
+      pkg <- node$text[node$token == "SYMBOL_PACKAGE"]
+      fn <- node$text[node$token %in% c("SYMBOL_FUNCTION_CALL", "SYMBOL", "STR_CONST")]
+      if (length(pkg) != 1 || length(fn) != 1) next
+      topico <- paste0(nombre(pkg), spans$text[i], nombre(fn))
+      if (!any(node$token == "SYMBOL_FUNCTION_CALL")) {
+        if (is.function(obtener(topico))) topicos <- c(topicos, topico)
+        next
+      }
+      id <- padre[as.character(head)]
+      revisar_llamada(topico, desc(id), protegido(id, nombre(pkg)))
+    }
+    calls <- pd[pd$token == "SYMBOL_FUNCTION_CALL" & !pd$parent %in% spans$parent, , drop = FALSE]
+    for (i in seq_len(nrow(calls))) {
+      fn <- nombre(calls$text[i])
+      pkg <- which(vapply(exportadas, function(exports) fn %in% exports, logical(1)))
+      if (!length(pkg)) next
+      # Una llamada sin prefijo puede ser una función definida en el propio bloque.
+      topicos <- c(topicos, paste0(paquetes[pkg[1]], "::", fn))
+    }
+  }
+  # shortcut: 30 extractos únicos por consulta; ampliar si las plantillas crecen.
+  topicos <- head(setdiff(unique(topicos), revisados), max(0L, 30L - length(revisados)))
+}
+
 for (topico in topicos) {
-  partes <- strsplit(topico, "::", fixed = TRUE)[[1]]
+  partes <- strsplit(topico, ":{2,3}")[[1]]
   pkg <- partes[1]
   fn <- partes[2]
-  if (!requireNamespace(pkg, quietly = TRUE)) {
+  if (revisar) cat("@@R-API-TOPIC@@ ", topico, "\n", sep = "")
+  f <- obtener(topico)
+  if (is.null(f)) {
     cat(topico, ": PAQUETE NO INSTALADO, no lo uses\n", sep = "")
     next
   }
   version <- as.character(utils::packageVersion(pkg))
-  f <- try(get(fn, envir = asNamespace(pkg)), silent = TRUE)
-  if (inherits(f, "try-error") || !is.function(f)) {
+  if (!is.function(f)) {
     cat(topico, ": NO EXISTE en la version ", version, " instalada\n", sep = "")
     next
   }
   cat(topico, " [", pkg, " ", version, "]: ",
       paste(trimws(deparse(args(f))), collapse = " "), "\n", sep = "")
+  key <- paste(pkg, version, sep = ":")
+  if (!exists(key, envir = bases, inherits = FALSE)) {
+    db <- tryCatch(tools::Rd_db(pkg), error = function(e) list())
+    aliases <- lapply(db, function(rd) vapply(
+      rd[vapply(rd, function(e) identical(attr(e, "Rd_tag"), "\\alias"), logical(1))],
+      function(e) paste(unlist(e), collapse = ""), character(1)))
+    assign(key, list(db = db, aliases = aliases), bases)
+  }
+  base <- get(key, envir = bases, inherits = FALSE)
+  page <- which(vapply(base$aliases, function(a) fn %in% a, logical(1)))
+  if (!length(page)) next
+  lines <- tryCatch(utils::capture.output(tools::Rd2txt(base$db[[page[1]]],
+                    options = list(underline_titles = FALSE))), error = function(e) character())
+  for (section in c("Usage:", "Arguments:", "Details:")) {
+    start <- match(section, trimws(lines))
+    if (is.na(start) || start == length(lines)) next
+    tail <- lines[seq.int(start + 1, length(lines))]
+    end <- which(grepl("^[[:upper:]][[:alpha:] /]+:$", tail))
+    if (length(end)) tail <- head(tail, end[1] - 1L)
+    excerpt <- trimws(gsub("[[:space:]]+", " ", paste(tail, collapse = " ")))
+    if (nzchar(excerpt)) cat("  ", section, " ", substr(excerpt, 1L, 350L), "\n", sep = "")
+  }
 }
+if (revisar) cat("@@R-API-OK@@\n")
 """
 # Tope alto a propósito: la plantilla más grande nombra 17 funciones y deben documentarse
 # todas. Una sola llamada a Rscript las resuelve, así que el coste no crece con la lista.
@@ -1626,21 +1783,42 @@ FIRMAS_MAX = 30
 
 def function_signatures(rs: str | None, nombres, temp_dir: Path | None = None,
                         timeout: int = 60) -> str:
-    """Firmas reales de `pkg::fn` leídas del R instalado.
-
-    Las reglas escritas a mano caducan cuando el usuario actualiza un paquete; esto se
-    lee en el momento de la consulta, así que siempre describe la versión que ejecutará
-    el código.
-    """
+    """Firmas y extractos de ayuda de las versiones instaladas en R."""
     limpios = [n for n in dict.fromkeys(nombres)
                if re.fullmatch(r"[A-Za-z][\w.]*::[\w.]+", n or "")][:FIRMAS_MAX]
     if not rs or not limpios:
         return ""
+    return _r_api_documentation(rs, limpios, temp_dir, timeout)
+
+
+def check_r_calls(rs: str, code: str, documented: set[str], temp_dir: Path) -> tuple[str, list[str]]:
+    """Lee ayuda para llamadas nuevas y señala incompatibilidades estáticas sin evaluar R."""
+    output = _r_api_documentation(rs, sorted(documented), temp_dir, 60, code)
+    if not output.endswith("@@R-API-OK@@"):
+        return "", ["No se pudo consultar la ayuda y comprobar las llamadas en el R instalado."]
+    docs, errors = [], []
+    for line in output.splitlines():
+        if line.startswith("@@R-API-TOPIC@@ "):
+            documented.add(line.removeprefix("@@R-API-TOPIC@@ "))
+        elif line.startswith("@@R-API-ERROR@@ "):
+            errors.append(line.removeprefix("@@R-API-ERROR@@ "))
+        elif line != "@@R-API-OK@@":
+            docs.append(line)
+    return "\n".join(docs), list(dict.fromkeys(errors))
+
+
+def _r_api_documentation(rs: str, topics: list[str], temp_dir: Path | None,
+                         timeout: int, code: str | None = None) -> str:
     carpeta = Path(tempfile.mkdtemp(prefix="analizar_firmas_", dir=temp_dir))
     try:
         script = carpeta / "firmas.R"
         script.write_text(CHAT_SIGN_R, encoding="utf-8")
-        salida, _err, codigo = run_process([rs, str(script), *limpios], timeout=timeout)
+        args = [rs, "--vanilla", str(script)]
+        if code is not None:
+            candidate = carpeta / "propuesta.R"
+            candidate.write_text(code, encoding="utf-8")
+            args.extend(["--revisar", str(candidate)])
+        salida, _err, codigo = run_process([*args, *topics], timeout=timeout)
         return (salida or "").strip() if codigo == 0 else ""
     except Exception as exc:                                      # noqa: BLE001
         log(f"no se pudieron leer las firmas de R: {exc}")
@@ -1726,7 +1904,8 @@ tabla <- function(x) {
 DIAGNOSTIC_PACKAGES = (
     "stats", "boot", "MASS", "nnet", "cluster", "survival", "psych", "coefficientalpha", "effectsize",
     "emmeans", "afex", "lme4", "ordinal", "glmmTMB", "lavaan", "semTools", "lavaangui", "misty", "mice", "pROC",
-    "metafor", "MVN", "readxl", "haven", "jsonlite",
+    "metafor", "MVN", "fpc", "biotools", "car", "coin", "rstatix", "lmtest", "sandwich", "AER",
+    "readxl", "haven", "jsonlite",
 )
 
 
@@ -1759,15 +1938,21 @@ def diagnose_r() -> dict:
     return result
 
 
-def chat_r_script(code: str, prof: dict, keep: list[str] | None = None) -> str:
+def chat_r_script(code: str, prof: dict, keep: list[str] | None = None, *,
+                  text_columns: tuple[int, ...] = ()) -> str:
     """Script completo: lectura que impone la app + el código del modelo."""
     datos = prof.get("data_for_r") or prof.get("read_file") or prof.get("file")
     columnas = ""
     if keep:
         columnas = ("dat <- dat[, intersect(c("
                     + ", ".join(json.dumps(c) for c in keep) + "), names(dat)), drop = FALSE]\n")
+    classes = ""
+    if text_columns:
+        types = ", ".join('"character"' if i in text_columns else "NA"
+                          for i in range(1, len(prof["columns"]) + 1))
+        classes = f", colClasses = c({types})"
     return (f"dat <- utils::read.csv({json.dumps(str(datos))}, check.names = FALSE,\n"
-            f"                      encoding = \"UTF-8\", na.strings = c(\"\", \"NA\"))\n"
+            f"                      encoding = \"UTF-8\", na.strings = c(\"\", \"NA\"){classes})\n"
             + columnas
             # Alias defensivo: en un prompt en español el modelo tiende a escribir `datos`.
             + "datos <- dat\n"
@@ -1795,7 +1980,8 @@ def r_parse_check(rs: str, path: Path, timeout: int = 30) -> tuple[bool, str]:
 
 
 def chat_run_r(code: str, prof: dict, rs: str | None, keep: list[str] | None = None,
-               timeout: int = 300, temp_dir: Path | None = None) -> tuple[bool, str]:
+               timeout: int = 300, temp_dir: Path | None = None, *,
+               text_columns: tuple[int, ...] = ()) -> tuple[bool, str]:
     """Valida y ejecuta el bloque. Si no es sintácticamente válido, lanza RSyntaxError."""
     if not rs:
         return False, "no hay Rscript en este equipo"
@@ -1810,7 +1996,7 @@ def chat_run_r(code: str, prof: dict, rs: str | None, keep: list[str] | None = N
         if not valid:
             raise RSyntaxError(error)
         script = carpeta / "chat.R"
-        script.write_text(chat_r_script(code, prof, keep), encoding="utf-8")
+        script.write_text(chat_r_script(code, prof, keep, text_columns=text_columns), encoding="utf-8")
         out, err, codigo = run_process([rs, str(script)], timeout=timeout, cwd=str(carpeta))
         salida = ((out or "") + ("\n" + err if (err or "").strip() else "")).strip()
         if len(salida) > CHAT_R_LIMITE_SALIDA:

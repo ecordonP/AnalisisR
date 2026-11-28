@@ -58,7 +58,7 @@ printf '{"action":"selftest"}' > dist/AnalizaR/temporales/v/request.json
 cat dist/AnalizaR/temporales/v/result.json
 ```
 
-Debe devolver `version`, `frozen: true`, `tabs: 4`, `templates: 27`, si se ha detectado R
+Debe devolver `version`, `frozen: true`, `tabs: 4`, `templates: 28`, si se ha detectado R
 (`r_ready`) y la ruta de `Rscript`. Con `{"action":"diagnose"}` se obtiene la versión de R
 y el estado de los paquetes requeridos.
 

@@ -1,8 +1,42 @@
-"""Presupuesto fijo en la app y desactivación en chat y sondeos, sin red."""
+"""Presupuesto opcional en consultas manuales y desactivación en plantillas y sondeos."""
+import io
+import json
+
 import pytest
 
 import AnalisisR as app
 import analisisr_core as core
+
+
+@pytest.mark.parametrize("action, template, budget, expected", [
+    ("chat", "", 64000, 64000),
+    ("chat", "Descriptivos", 64000, 0),
+    ("chat", "", 64001, 0),
+    ("probe", "", 64000, 0),
+])
+def test_presupuesto_positivo_solo_en_chat_manual_local(action, template, budget, expected):
+    request = dict(backend="local", host="", model="qwen", action=action, plantilla=template,
+                   reasoning_budget=budget)
+    assert app.make_backend(request).rb == expected
+
+
+def test_consulta_manual_usa_el_presupuesto_una_vez(tmp_path, monkeypatch):
+    budgets = []
+    answers = iter(["AYUDA: stats::lm", "Respuesta final"])
+
+    def urlopen(request, **kwargs):
+        payload = json.loads(request.data)
+        budgets.append(payload["reasoning_budget_tokens"])
+        response = {"choices": [{"message": {"content": next(answers)}}]}
+        return io.BytesIO(json.dumps(response).encode())
+
+    monkeypatch.setattr(core.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(core, "find_rscript", lambda: None)
+    monkeypatch.setattr(core, "chat_r_help", lambda *args, **kwargs: "Ayuda de prueba")
+    request = dict(action="chat", backend="local", host="", model="qwen", ask="Explica el ajuste",
+                   run_r=True, reasoning_budget=64000)
+    assert app.converse(request, tmp_path)["answer"] == "Respuesta final"
+    assert budgets == [64000, 0]
 
 
 @pytest.mark.parametrize("kind,model,options", [

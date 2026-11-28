@@ -326,6 +326,7 @@ def test_las_firmas_se_leen_del_r_instalado():
     assert "MVN::mvn" in objetivo and "lavaan::sem" in objetivo
     firmas = engine.function_signatures(rs, objetivo)
     assert "MVN::mvn" in firmas and "mvn_test" in firmas
+    assert "Usage:" in firmas and "Arguments:" in firmas
     # La versión instalada queda escrita junto a la firma.
     assert "[MVN " in firmas and "[lavaan " in firmas
     # Una función inexistente se declara como tal en vez de callarse.

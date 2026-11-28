@@ -96,6 +96,7 @@ def test_codigo_se_ejecuta_directamente_con_r_habilitado(tmp_path, monkeypatch):
     data.write_text("x\n1\n2\n3\n", encoding="utf-8")
     profile = app.prepare_data({"data": str(data)}, tmp_path)
     monkeypatch.setattr(app.engine, "find_rscript", lambda: "Rscript")
+    monkeypatch.setattr(app.engine, "check_r_calls", lambda *args: ("", []))
     calls = []
     monkeypatch.setattr(app.engine, "chat_run_r", lambda code, *args, **kw: (calls.append(code) or True, "2"))
     request = {"ask": "Media", "profile": profile, "run_r": True}

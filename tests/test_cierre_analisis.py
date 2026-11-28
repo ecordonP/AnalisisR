@@ -24,6 +24,7 @@ def calculation(tmp_path, monkeypatch):
     source.write_text("item1,item2,item3\n1,2,1\n2,3,2\n3,4,3\n", encoding="utf-8")
     profile = app.prepare_data({"data": str(source)}, tmp_path)
     monkeypatch.setattr(app.engine, "find_rscript", lambda: "Rscript")
+    monkeypatch.setattr(app.engine, "check_r_calls", lambda *args: ("", []))
     return dict(ask="Fiabilidad", profile=profile, run_r=True, share_output=True), tmp_path
 
 

@@ -176,15 +176,21 @@ según tu servidor o cuenta. Los nombres de modelo son editables.</p>
 <p>Los valores iniciales son <b>64000 tokens de salida</b> y <b>300 segundos
 (5 minutos) por operación</b>, editables en Endpoints IA. El límite efectivo de
 salida depende también del modelo y del servidor.</p>
-<p>El <b>razonamiento está desactivado con presupuesto fijo 0</b>. AnalizaR Desktop envía
-el parámetro equivalente de cada proveedor al conversar y probar el modelo.
+<p>El <b>razonamiento está desactivado por defecto</b>. Las plantillas y las pruebas de
+conexión solicitan presupuesto cero.
 Selecciona un modelo que permita desactivarlo: los que requieren razonamiento
 se rechazan, sin activarlo automáticamente como alternativa. Si el servidor
 informa de pensamiento o tokens de razonamiento pese a la petición, se muestra
 un error. Un servidor que no informa del consumo interno no permite verificarlo.</p>
+<p>Con <b>Local (llama-server)</b>, la casilla <b>Razonamiento manual (máx. 64.000 tokens)</b>
+activa el razonamiento en la primera llamada de una consulta escrita a mano.
+Los pasos posteriores de la misma consulta solicitan presupuesto cero. El servidor
+y la plantilla del modelo deben admitir el presupuesto por petición.</p>
 <p><b>Probar conexión</b> presenta en la misma pestaña si la conexión ha funcionado,
 la URL, el modelo configurado, el modelo informado por el servidor cuando esté
-disponible, modelos anunciados y avisos. Un modelo que no figura en el listado
+disponible, modelos anunciados y avisos. Rellena <b>Modelo</b> con el nombre informado
+o con el único modelo del listado. Si hay varios sin un nombre identificado, elige
+uno del listado. Un modelo que no figura en el listado
 debe revisarse; no equivale a haber validado una generación con ese modelo.</p>
 <p>La clave puede guardarse cifrada mediante el almacén propio de AnalizaR Desktop.
 Un campo vacío al guardar conserva la clave anterior. Cada proveedor también
@@ -210,10 +216,10 @@ al final de la respuesta el último script R ejecutado. Puedes consultarlo sin
 autorizar el envío de la salida al endpoint.</p>
 <p>La ejecución de R está marcada por defecto y no requiere una confirmación
 adicional por cada bloque. Puedes desactivarla desde su casilla. La opción de
-enviar la salida al endpoint también está marcada por defecto y se controla por separado.
-Mientras esté activa, las salidas R, que pueden contener valores de los datos,
-se enviarán al endpoint seleccionado para interpretarlas. Desmárcala para
-mantener los resultados locales.</p>
+enviar la salida de R indica el proveedor. Se marca por defecto para
+<b>Local (llama-server)</b> y se desmarca para los demás proveedores o al editar
+la URL. Cuando está marcada, el proveedor recibe la salida, que puede contener
+valores de los datos.</p>
 <p>Antes de ejecutar, se analiza localmente la sintaxis del código. Si es inválida,
 la aplicación solicita una corrección sin ejecutar ese bloque ni abrir los datos.
 Solo se devuelve a la IA el código que propuso y el diagnóstico del analizador.
@@ -279,7 +285,10 @@ sigue trabajando.</p>
 <li><b>Consistencia interna:</b> utiliza coefficientalpha para alfa y omega de puntuaciones observadas, brutos y estandarizados, con IC y cambios al eliminar cada ítem. Añade estimaciones ordinales que distinguen la fiabilidad de las respuestas observadas de la respuesta latente, como explica <a href="https://search.r-project.org/CRAN/refmans/semTools/html/compRelSEM.html">semTools</a>. Conserva la misma muestra en las comparaciones y no invierte ítems sin claves explícitas.</li>
 <li><b>Correlación:</b> eliges dos o más variables y se calculan todos sus pares con los casos válidos de cada par. El método se elige par a par según la naturaleza de las dos variables y las pruebas de normalidad (Shapiro-Wilk en cada variable y normalidad bivariante con <a href="https://cran.r-project.org/web/packages/MVN/index.html">MVN</a> en los pares cuantitativos): Pearson con normalidad bivariante no rechazada, Spearman o tau-b de Kendall en caso contrario, punto-biserial y phi cuando hay binarias, y ninguna correlación con una nominal de más de dos categorías. Devuelve la matriz y una tabla por par con el método elegido y su motivo, IC, p y p ajustado por Holm, con sensibilidad a observaciones influyentes y sin interpretación causal.</li>
 <li><b>Curva ROC y capacidad diagnóstica:</b> discriminación de una respuesta binaria con <a href="https://search.r-project.org/CRAN/refmans/pROC/html/roc.html">pROC</a>: caso positivo y dirección declarados, área con IC de DeLong, sensibilidad y especificidad con IC, puntos de corte advirtiendo de su optimismo, comparación de áreas emparejadas y valores predictivos solo con prevalencia justificada.</li>
-<li><b>Descriptivos:</b> resúmenes adecuados a cada escala, IC de medias, frecuencias, porcentajes y alertas de valores atípicos sin eliminarlos.</li>
+<li><b>Descriptivos:</b> el formulario ofrece por defecto un cálculo en R sin IA, con
+agrupación opcional, recuentos de casos válidos y ausentes, resúmenes de continuas y
+frecuencias de categorías. Desmarca <b>Ejecutar en R sin IA</b> para usar la variante
+asistida, que también solicita IC de medias y diagnósticos de valores atípicos.</li>
 <li><b>Diferencia entre medias:</b> t de Welch, Brown–Forsythe, Shapiro–Wilk por grupo y g de Hedges; distingue diferencias de medias de contrastes de rangos.</li>
 <li><b>Fiabilidad:</b> alfa y omega observados con <a href="https://cran.r-project.org/web/packages/coefficientalpha/refman/coefficientalpha.html">coefficientalpha</a>, brutos y estandarizados, errores estándar, IC y contrastes de tau-equivalencia y homogeneidad; análisis paralelo y coeficientes ordinales complementarios cuando procedan.</li>
 <li><b>Invarianza de medida:</b> el modelo de medida que defines, con sus latentes e indicadores, comparado entre grupos con lavaan y <a href="https://search.r-project.org/CRAN/refmans/semTools/html/measEq.syntax.html">semTools</a>: secuencia configural, métrica, escalar y estricta, contrastes corregidos y ΔCFI/ΔRMSEA como orientación, invarianza parcial documentada y comparación de medias latentes solo cuando procede. La normalidad multivariante se comprueba <b>en cada grupo</b> con MVN (Mardia y Henze-Zirkler) y fija un estimador único para toda la secuencia: basta que un grupo la rechace para usar MLR, y los indicadores ordinales llevan WLSMV con umbrales.</li>
@@ -407,7 +416,9 @@ si están todas disponibles. La lista comprobada es exactamente esta:</p>
 <code>coefficientalpha</code>, <code>effectsize</code>, <code>emmeans</code>,
 <code>afex</code>, <code>lme4</code>, <code>ordinal</code>, <code>glmmTMB</code>,
 <code>lavaan</code>, <code>semTools</code>, <code>lavaangui</code>, <code>misty</code>,
-<code>mice</code>, <code>pROC</code>, <code>metafor</code>, <code>MVN</code>, <code>readxl</code>,
+<code>mice</code>, <code>pROC</code>, <code>metafor</code>, <code>MVN</code>,
+<code>fpc</code>, <code>biotools</code>, <code>car</code>, <code>coin</code>,
+<code>rstatix</code>, <code>lmtest</code>, <code>sandwich</code>, <code>AER</code>, <code>readxl</code>,
 <code>haven</code> y <code>jsonlite</code>.</p>
 <p><code>stats</code>, <code>boot</code>, <code>MASS</code>, <code>nnet</code>,
 <code>cluster</code> y <code>survival</code> vienen con R; los demás se instalan.</p>

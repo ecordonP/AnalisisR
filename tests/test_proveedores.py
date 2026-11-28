@@ -1,6 +1,7 @@
 """Regresiones de los endpoints de IA con transporte simulado."""
 from __future__ import annotations
 
+import io
 import json
 
 import pytest
@@ -92,6 +93,37 @@ def test_probe_sin_listado_cae_en_ping():
     b._http_json = lambda *a, **k: {"model": "gpt-4o-mini", "usage": {}}
     r = b.probe()
     assert r["ok"] and "list_models_error" in r
+
+
+@pytest.mark.parametrize("alias", ["modelo-local", None])
+def test_probe_local_usa_el_alias_o_consulta_el_listado(monkeypatch, alias):
+    backend = V.Backend("local", "", None, 10, 0, 0.0, 10)
+    respuestas = {"/health": {"status": "ok"}, "/props": {"model_alias": alias}}
+    if alias is None:
+        respuestas["/v1/models"] = {"data": [{"id": "modelo-listado"}]}
+    consultadas = []
+
+    def urlopen(url, **kwargs):
+        ruta = url.removeprefix(backend.host)
+        consultadas.append(ruta)
+        return io.BytesIO(json.dumps(respuestas[ruta]).encode())
+
+    monkeypatch.setattr(V.urllib.request, "urlopen", urlopen)
+    result = backend.probe()
+    assert result["model_alias"] == alias
+    assert result["available_models"] == ([] if alias else ["modelo-listado"])
+    assert consultadas == list(respuestas)
+
+
+@pytest.mark.parametrize("n_ctx, warns", [(8192, True), (131072, False), (None, False)])
+def test_probe_local_conserva_el_contexto_informado_y_avisa_si_es_menor(monkeypatch, n_ctx, warns):
+    backend = V.Backend("local", "", None, 10, 0, 0.0, 10)
+    props = {"model_alias": "modelo", "default_generation_settings": {"n_ctx": n_ctx}}
+    monkeypatch.setattr(V.urllib.request, "urlopen",
+                        lambda url, **kwargs: io.BytesIO(json.dumps(props if url.endswith("/props") else {}).encode()))
+    result = backend.probe()
+    assert result["n_ctx"] == n_ctx
+    assert ("--ctx-size 131072" in result.get("warning", "")) is warns
 
 
 def test_probe_reporta_error_del_proveedor():
@@ -215,14 +247,36 @@ def _local(rb, monkeypatch, respuesta=None):
 def test_presupuesto_cero_desactiva_el_pensamiento_en_local(monkeypatch):
     _, enviado = _local(0, monkeypatch)
     assert enviado["reasoning_budget"] == 0
+    assert enviado["reasoning_budget_tokens"] == 0
     assert enviado["reasoning_effort"] == "none"
     assert enviado["chat_template_kwargs"] == {"enable_thinking": False}
 
 
-def test_con_presupuesto_positivo_local_no_manda_chat_template_kwargs(monkeypatch):
-    _, enviado = _local(400, monkeypatch)
-    assert enviado["reasoning_budget"] == 400
-    assert "chat_template_kwargs" not in enviado
+def test_con_presupuesto_positivo_local_activa_el_pensamiento(monkeypatch):
+    _, enviado = _local(64000, monkeypatch)
+    assert enviado["reasoning_budget_tokens"] == 64000
+    assert enviado["chat_template_kwargs"] == {"enable_thinking": True}
+
+
+def test_presupuesto_positivo_local_rechaza_exceso_reportado(monkeypatch):
+    response = {"choices": [{"message": {"content": "ok"}}],
+                "usage": {"completion_tokens_details": {"reasoning_tokens": 64001}}}
+    with pytest.raises(RuntimeError, match="superó el presupuesto de 64000"):
+        _local(64000, monkeypatch, response)
+
+
+def test_el_corte_local_no_repite_una_peticion_con_razonamiento(monkeypatch):
+    backend = V.Backend("local", "", "qwen", 64000, 64000, 0.0, 10)
+    calls = []
+
+    def timeout(*args):
+        calls.append(args)
+        raise TimeoutError()
+
+    monkeypatch.setattr(backend, "_chat_local", timeout)
+    with pytest.raises(SystemExit, match="el motor local no responde"):
+        backend.chat("sistema", "consulta")
+    assert len(calls) == 1
 
 
 def _local_404(monkeypatch, modelo, ids):

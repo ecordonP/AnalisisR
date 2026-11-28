@@ -66,6 +66,7 @@ def test_salida_r_solo_se_envia_con_consentimiento(data, monkeypatch, share):
     source, folder = data
     profile = app.prepare_data({"data": str(source)}, folder)
     monkeypatch.setattr(app.engine, "find_rscript", lambda: "Rscript")
+    monkeypatch.setattr(app.engine, "check_r_calls", lambda *args: ("", []))
     monkeypatch.setattr(app.engine, "chat_run_r", lambda *a, **kw: (True, "PRIVADO 12345"))
     backend = Backend(["```r\nprint(mean(dat$x))\n```", "La media es 2."])
     result = app.converse({"profile": profile, "ask": "Calcula la media", "run_r": True,
@@ -92,6 +93,7 @@ def test_salida_tabular_se_muestra_sin_bloque_de_consola(data, monkeypatch, shar
     profile = app.prepare_data({"data": str(source)}, folder)
     table = "| Variable | Media |\n| --- | --- |\n| x | 2 |"
     monkeypatch.setattr(app.engine, "find_rscript", lambda: "Rscript")
+    monkeypatch.setattr(app.engine, "check_r_calls", lambda *args: ("", []))
     monkeypatch.setattr(app.engine, "chat_run_r", lambda *a, **kw: (True, table))
     backend = Backend(['```r\ntabla(data.frame(Variable="x", Media=mean(dat$x)))\n```', table])
     result = app.converse({"profile": profile, "ask": "Media", "run_r": True,
@@ -108,6 +110,7 @@ def test_resultados_siempre_tienen_tabla_sin_pedirlo(data, monkeypatch, share):
     source, folder = data
     profile = app.prepare_data({"data": str(source)}, folder)
     monkeypatch.setattr(app.engine, "find_rscript", lambda: "Rscript")
+    monkeypatch.setattr(app.engine, "check_r_calls", lambda *args: ("", []))
     monkeypatch.setattr(app.engine, "chat_run_r", lambda *a, **kw: (True, "[1] 2.5"))
     backend = Backend(["```r\nprint(mean(dat$x))\n```", "La media es 2.5."])
     result = app.converse({"profile": profile, "ask": "Calcula la media", "run_r": True,

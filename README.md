@@ -28,22 +28,25 @@ necesaria y no permite ninguna operación.
 
 ### Conversación con la IA
 
-- Proveedores: servidor local (llama-server), OpenAI, DeepSeek, Anthropic y Google Gemini,
-  además del modo sin IA. Modelo, límite de salida y tiempo por operación editables.
-- El razonamiento se solicita **desactivado** en todos los proveedores; si el servidor
-  informa de tokens de pensamiento, la respuesta se rechaza.
+- Proveedores: servidor local (llama-server), OpenAI, DeepSeek, Anthropic y Google Gemini.
+  Modelo, límite de salida y tiempo por operación editables.
+- El razonamiento viene **desactivado**. Con **Local (llama-server)** puedes activarlo
+  para consultas manuales con un presupuesto de 64.000 tokens.
 - Las claves se guardan con el gestor de credenciales del sistema, DPAPI en Windows o
   Fernet en los demás; nunca viajan en las sesiones guardadas ni en las peticiones.
-- El endpoint recibe el **diccionario de variables sin filas** y la conversación. Enviarle
-  la salida de R es una casilla independiente que puedes desmarcar para que los resultados
-  no salgan del equipo.
+- El endpoint recibe el **diccionario de variables sin filas** y la conversación con IA.
+  La casilla para compartir la salida de R se activa por defecto con **Local (llama-server)**.
 
 ### Análisis con R
 
-- Una plantilla se **ejecuta directamente** desde su formulario: el prompt no se escribe en
+- Una plantilla con IA se **ejecuta directamente** desde su formulario: el prompt no se escribe en
   el cuadro de consulta ni se muestra en el chat. Mientras corre aparece **Realizando
   análisis solicitado… Espere por favor** y después el nombre de la plantilla; el endpoint
   recibe el texto íntegro. Lo que escribas a mano se envía y se muestra tal cual.
+- **Descriptivos** se ejecuta en R sin IA por defecto. Su formulario permite elegir variables y
+  un grupo opcional. La salida incluye recuentos de casos válidos y ausentes, resúmenes de
+  variables continuas y frecuencias de categorías. Las tablas se pueden exportar a Word.
+  Desmarca **Ejecutar en R sin IA** en el formulario para usar la variante asistida.
 - Mientras se ejecuta un análisis, el chat anota el **paso en curso** con sus tiempos
   (consulta al endpoint, respuesta recibida, ejecución de cada bloque de R, ayuda de R), de
   modo que una espera larga no parezca un cuelgue. El registro conserva el detalle.
@@ -55,13 +58,16 @@ necesaria y no permite ninguna operación.
   más R con la versión que hizo el cálculo. La bibliografía de cada plantilla es una
   lista cerrada, así que el modelo cita de ella y tiene prohibido inventar obras, años
   o DOI.
+- Antes de consultar a la IA se leen firmas y extractos breves de la ayuda del R instalado
+  para las funciones identificadas. Se comprueban también las funciones nuevas del código
+  propuesto antes de ejecutarlo. Las incompatibilidades detectadas se devuelven para revisión.
 - La sintaxis del código generado se comprueba localmente antes de ejecutarlo; los errores
   se devuelven para corregirlos, con un máximo de tres fallos sintácticos consecutivos.
 - Hasta seis bloques de R y tres consultas de ayuda por turno, cada bloque autocontenido y
   en una sesión nueva de R.
 - Los resultados se presentan en tablas; la notación LaTeX habitual se convierte a símbolos
   legibles sin necesidad de instalar TeX.
-- Diagnóstico del entorno: versión de R, bibliotecas y estado de los 25 paquetes que pueden
+- Diagnóstico del entorno: versión de R, bibliotecas y estado de los 33 paquetes que pueden
   necesitar las plantillas, sin instalar nada ni conectarse a la red.
 
 ### Sesiones, informes y privacidad
@@ -116,21 +122,33 @@ Los análisis requieren los paquetes R que utilice el código generado.
 
 ## Endpoints y privacidad
 
-Configura proveedor, URL y modelo en **Endpoints IA** y usa **Probar conexión**.
+Configura el proveedor y la URL en **Endpoints IA** y usa **Probar conexión**.
+El campo **Modelo** se completa si el servidor informa un nombre o anuncia un único
+modelo. Si aparecen varios sin un nombre identificado, elige uno del listado.
+Para **Local (llama-server)**, inicia el servidor con
+`tools\iniciar_llama_server.bat -m "ruta\modelo.gguf"`. El lanzador requiere
+`llama-server.exe` en el PATH y usa **131.072 tokens** de contexto, una ranura y el
+puerto 8090. Puedes pasar tus argumentos habituales. Si arrancas el servidor
+por tu cuenta, usa `--ctx-size 131072 --parallel 1`. **Probar conexión** muestra
+la ventana que informa el servidor y avisa si es menor.
 Los valores iniciales son **64000 tokens** de salida y **300 segundos (5 minutos)**
 de tiempo por operación; ambos son editables. El límite efectivo de salida
 depende también del modelo y del servidor.
 Los nombres de modelo son editables y dependen de lo que permita el proveedor.
-El razonamiento está desactivado con presupuesto fijo **0**, tanto en el chat
-como en las peticiones de prueba. Se solicita `reasoning_effort: none` en OpenAI,
+Las plantillas, las pruebas de conexión y las consultas con la casilla de razonamiento
+desmarcada solicitan un presupuesto de **0**. Se solicita `reasoning_effort: none` en OpenAI,
 `thinking: disabled` en DeepSeek y Anthropic, y `thinkingBudget: 0` en Gemini.
 En llama-server se envían presupuesto cero, esfuerzo `none` y
 `enable_thinking: false`. Los modelos clásicos sin modo de razonamiento no
 reciben parámetros innecesarios. Sonnet 5.5 usa `between_tools` sin herramientas.
-Los modelos conocidos que exigen razonamiento se rechazan al guardar o utilizar
-el endpoint. Si el proveedor rechaza la desactivación, no se activa como alternativa;
-si informa de tokens o bloques de pensamiento, la respuesta se rechaza.
+Los modelos en la nube que exigen razonamiento se rechazan al guardar o utilizar
+el endpoint. Si la respuesta incluye pensamiento pese a solicitar su desactivación,
+se rechaza.
 Un servidor que omite esa información no permite verificar el consumo interno.
+Con **Local (llama-server)**, marca **Razonamiento manual (máx. 64.000 tokens)** en
+**Chat y R**. El presupuesto se envía en la primera llamada de cada consulta escrita
+a mano. Los pasos posteriores solicitan presupuesto cero. Se requiere una versión
+del servidor y una plantilla de modelo que admitan el presupuesto por petición.
 Consulta los parámetros oficiales de [OpenAI](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create),
 [DeepSeek](https://api-docs.deepseek.com/guides/thinking_mode/),
 [Anthropic](https://platform.claude.com/docs/en/build-with-claude/thinking)
@@ -173,11 +191,11 @@ sesiones ni borra archivos originales o informes guardados. Si una carpeta
 está bloqueada o la sesión supera 1 GiB/10000 archivos en memoria, se informa
 del fallo de limpieza sin descartar la copia de trabajo.
 
-El endpoint recibe el diccionario sin filas y la conversación. La ejecución de R
+En las consultas con IA, el endpoint recibe el diccionario sin filas y la conversación con IA. La ejecución de R
 está marcada por defecto y puedes desactivarla. La casilla independiente para
-enviar la salida R al endpoint también está marcada por defecto: desmárcala
-si quieres mantener los resultados locales. Las salidas pueden contener valores
-de los datos y se envían al endpoint seleccionado para su interpretación. R se ejecuta con
+compartir la salida de R indica el proveedor. Se marca por defecto para **Local (llama-server)**
+y se desmarca para los demás proveedores. Al editar la URL se desmarca. Las salidas pueden
+contener valores de los datos. R se ejecuta con
 los permisos del usuario; el filtro de operaciones no es un aislamiento de seguridad.
 
 ## Sesiones, informes y herramientas
@@ -197,8 +215,7 @@ los permisos del usuario; el filtro de operaciones no es un aislamiento de segur
   Incluye `lavaan`, `semTools`, `lavaangui`, `coefficientalpha`, `misty` y `mice`,
   con su versión si están disponibles o el estado «No instalado» si faltan.
 - **Usar plantilla**, en Chat y R, abre un formulario para seleccionar variables
-  reales. Inserta sus nombres sin comillas y separados por comas; no envía la
-  consulta automáticamente ni deja campos pendientes entre corchetes.
+  reales. **Ejecutar análisis** inicia el análisis con la selección del formulario.
   Incluye **Diferencia entre medias** para dos grupos independientes, **ANOVA**
   de un factor y **Tablas de contingencia** con frecuencias, porcentajes y asociación.
   Las veintiocho plantillas, ordenadas alfabéticamente, detallan estimandos, pruebas, diagnósticos, tamaños de efecto
