@@ -68,7 +68,7 @@ survives a plain `QProcess.kill()`.
 
 | Module | Role |
 | --- | --- |
-| `AnalisisR.py` | prompt templates (`TEMPLATES`, `SYSTEM`, `REFERENCIAS`/`CITAS`), `prepare_data`, `converse`, `worker`, `create_window` (the whole Qt window, defined inside the function; `build_environment` is the Entorno R tab) |
+| `AnalisisR.py` | loads the prompts from `assets/prompts.json` (`TEMPLATES`, `SYSTEM`, `REFERENCIAS`/`CITAS`, the source shared with the Rust port — edit prompts there, not in code), `prepare_data`, `converse`, `worker`, `create_window` (the whole Qt window, defined inside the function; `build_environment` is the Entorno R tab) |
 | `analisisr_core.py` | aliased as `engine`: readers, profiling, recoding, `PROVIDERS`/`Backend`, R discovery and execution, `RunLock`, process control |
 | `analisisr_ui.py` | `QSS` stylesheet, `Proc`, `PromptEdit`, Markdown→chat rendering |
 | `analisisr_secrets.py` | per-provider encrypted profiles (`backends.json`) in the OS config dir |
@@ -104,9 +104,11 @@ hand-written queries (templates already embed their own).
 the dictionary **without rows**, may propose R blocks, and each block is syntax-checked
 locally (`engine.r_parse_check`) before running. Hard caps live inline: 6 R attempts,
 3 help rounds, 3 consecutive syntax errors, last 20 history turns. Each R block starts a
-fresh session and must be self-contained.
+fresh session, but the objects and packages of the previous successful blocks of the same
+query are reloaded from `estado_r.RData`; the saved `analisis_N.R` accumulates them so it
+still reproduces on its own.
 
-**Templates drive the form.** A `TEMPLATES` prompt carries `[campo]` placeholders; `use_template`
+**Templates drive the form.** A `TEMPLATES` prompt (in `assets/prompts.json`) carries `[campo]` placeholders; `use_template`
 builds the dialog from them, so a new template with a new field needs its `labels` entry, plus the
 multi-select list, the distinctness pairs or the per-template minimum when they apply. Prompt text
 must contain no `"` and no brackets other than the placeholders — `tests/test_gui_operaciones.py`

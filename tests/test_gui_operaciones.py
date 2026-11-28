@@ -404,6 +404,12 @@ def test_nuevas_plantillas_validan_seleccion(window, monkeypatch, name, field, s
             listing.item(index).setSelected(True)
         for widget in dialog.findChildren(ui.QComboBox):
             widget.setCurrentIndex(1)
+        orden = dialog.findChild(ui.QLineEdit, "orden")
+        if orden is not None:
+            orden.setText("1, 2")
+        referencia = dialog.findChild(ui.QComboBox, "referencia")
+        if referencia is not None and referencia.isEditable():
+            referencia.setEditText("1")
         dialog.findChild(ui.QDialogButtonBox).accepted.emit()
         return dialog.result()
 
@@ -805,3 +811,45 @@ def test_guardar_rechaza_modelo_con_razonamiento_obligatorio(window, monkeypatch
     monkeypatch.setattr(ui.QMessageBox, "warning", lambda *a: warnings.append(a[-1]))
     window.save_endpoint()
     assert not saved and "no permite desactivar" in warnings[0]
+
+
+@pytest.mark.parametrize("name,field,expected", [
+    ("Regresión multinomial", "referencia", "La categoría de referencia de la respuesta es b"),
+    ("Regresión ordinal", "orden", "de menor a mayor, lo ha declarado el usuario: 3, 2, 1"),
+])
+def test_referencia_y_orden_se_eligen_entre_las_categorias_de_la_respuesta(window, monkeypatch, name, field, expected):
+    """Sin estos campos el modelo se detenía a preguntar en vez de calcular."""
+    import analisisr_ui as ui
+
+    avisos = []
+    monkeypatch.setattr(ui.QMessageBox, "information", lambda *args: avisos.append(args[-1]))
+    source = window.folder / "source.csv"
+    source.write_text("nivel,clase,x\n1,a,5\n2,b,6\n3,c,7\n1,a,8\n2,b,9\n3,c,1\n", encoding="utf-8")
+    window.loaded(app.prepare_data({"data": str(source)}, window.folder))
+    window.applied_request = window.data_request()
+
+    def choose(dialog):
+        respuesta = dialog.findChild(ui.QComboBox, "respuesta")
+        respuesta.setCurrentText("clase" if field == "referencia" else "nivel")
+        dialog.findChild(ui.QListWidget, "predictores").item(2).setSelected(True)
+        if field == "referencia":
+            combo = dialog.findChild(ui.QComboBox, "referencia")
+            assert [combo.itemText(i) for i in range(1, combo.count())] == ["a", "b", "c"]
+            assert not combo.isEditable()
+            combo.setCurrentText("b")
+        else:
+            orden = dialog.findChild(ui.QLineEdit, "orden")
+            assert orden.text() == "1, 2, 3"
+            orden.setText("3, 2")
+            dialog.findChild(ui.QDialogButtonBox).accepted.emit()
+            assert avisos and "1, 2, 3" in avisos[-1]
+            avisos.clear()
+            orden.setText("3, 2, 1")
+        dialog.findChild(ui.QDialogButtonBox).accepted.emit()
+        return dialog.result()
+
+    monkeypatch.setattr(ui.QDialog, "exec", choose)
+    window.templates.setCurrentText(name)
+    window.use_template()
+    assert not avisos, avisos
+    assert expected in enviado(window)

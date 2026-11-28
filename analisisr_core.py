@@ -1938,9 +1938,22 @@ def diagnose_r() -> dict:
     return result
 
 
+# Objetos y paquetes que pasan de un bloque correcto al siguiente de la misma consulta.
+# Solo se guardan al final del script: un bloque que falla no deja estado a medias.
+CHAT_STATE_LOAD = ("if (file.exists({p})) {{ load({p}); for (.p in .analizar_paquetes) "
+                   "suppressPackageStartupMessages(library(.p, character.only = TRUE)) }}\n")
+CHAT_STATE_SAVE = (".analizar_paquetes <- setdiff(.packages(), c(\"stats\", \"graphics\", \"grDevices\", "
+                   "\"utils\", \"datasets\", \"methods\", \"base\"))\n"
+                   "save(list = setdiff(ls(all.names = TRUE), c(\"dat\", \"datos\", \"tabla\", \"descriptivos\")), "
+                   "file = {p})\n")
+
+
 def chat_r_script(code: str, prof: dict, keep: list[str] | None = None, *,
-                  text_columns: tuple[int, ...] = ()) -> str:
-    """Script completo: lectura que impone la app + el código del modelo."""
+                  text_columns: tuple[int, ...] = (), state: Path | None = None) -> str:
+    """Script completo: lectura que impone la app + el código del modelo.
+
+    Con `state`, el script carga los objetos de los bloques anteriores y guarda los suyos.
+    """
     datos = prof.get("data_for_r") or prof.get("read_file") or prof.get("file")
     columnas = ""
     if keep:
@@ -1958,7 +1971,9 @@ def chat_r_script(code: str, prof: dict, keep: list[str] | None = None, *,
             + "datos <- dat\n"
             + "options(warn = 1, width = 120)\n"
             + CHAT_TABLE_R
-            + "# --- código del chat ---\n" + code.strip() + "\n")
+            + (CHAT_STATE_LOAD.format(p=json.dumps(str(state))) if state else "")
+            + "# --- código del chat ---\n" + code.strip() + "\n"
+            + (CHAT_STATE_SAVE.format(p=json.dumps(str(state))) if state else ""))
 
 class RSyntaxError(ValueError):
     """El analizador de R ha rechazado el código antes de ejecutarlo."""
@@ -1981,7 +1996,7 @@ def r_parse_check(rs: str, path: Path, timeout: int = 30) -> tuple[bool, str]:
 
 def chat_run_r(code: str, prof: dict, rs: str | None, keep: list[str] | None = None,
                timeout: int = 300, temp_dir: Path | None = None, *,
-               text_columns: tuple[int, ...] = ()) -> tuple[bool, str]:
+               text_columns: tuple[int, ...] = (), state: Path | None = None) -> tuple[bool, str]:
     """Valida y ejecuta el bloque. Si no es sintácticamente válido, lanza RSyntaxError."""
     if not rs:
         return False, "no hay Rscript en este equipo"
@@ -1996,7 +2011,8 @@ def chat_run_r(code: str, prof: dict, rs: str | None, keep: list[str] | None = N
         if not valid:
             raise RSyntaxError(error)
         script = carpeta / "chat.R"
-        script.write_text(chat_r_script(code, prof, keep, text_columns=text_columns), encoding="utf-8")
+        script.write_text(chat_r_script(code, prof, keep, text_columns=text_columns, state=state),
+                          encoding="utf-8")
         out, err, codigo = run_process([rs, str(script)], timeout=timeout, cwd=str(carpeta))
         salida = ((out or "") + ("\n" + err if (err or "").strip() else "")).strip()
         if len(salida) > CHAT_R_LIMITE_SALIDA:
