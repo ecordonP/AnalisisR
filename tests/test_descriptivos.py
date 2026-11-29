@@ -95,3 +95,83 @@ def test_los_valores_perdidos_por_variable_y_globales_cuentan_como_ausentes_en_t
     assert limpio["missing_applied"] == {"acuerdo": 1} and engine.load_metadata(source)["global_missing"] == []
     with pytest.raises(ValueError, match="como máximo 5"):
         app.prepare_data({"data": str(source), "global_missing": ["1", "2", "3", "4", "5", "6"]}, folder)
+
+
+def test_los_ausentes_que_reconoce_el_perfil_llegan_a_r_como_na(tmp_path):
+    source = tmp_path / "guiones.csv"
+    source.write_text("peso,grupo\n10.5,A\n-,B\nN/A,A\n12.5,null\n", encoding="utf-8")
+    folder = tmp_path / "op"
+    folder.mkdir()
+    profile = app.prepare_data({"data": str(source)}, folder)
+    assert (folder / "datos.csv").read_text(encoding="utf-8").splitlines()[1:] == ["10.5,A", ",B", ",A", "12.5,"]
+    answer = app.local_descriptives({"profile": profile, "variables": ["peso"]}, folder)["answer"]
+    # Con el guion, R leía la columna como texto y no había media.
+    assert "| Media | 11,50 |" in answer and "| Perdidos | 2 |" in answer
+
+
+def test_guardar_como_copia_los_cambios_en_csv_y_spss_sin_tocar_el_origen(tmp_path):
+    source = tmp_path / "encuesta.csv"
+    original = "nivel,peso,codigo\n1,10.5,01\n3,99,02\n2,12,01\n"
+    source.write_text(original, encoding="utf-8")
+    folder = tmp_path / "op"
+    folder.mkdir()
+    profile = app.prepare_data({"data": str(source), "classes": {"nivel": "ordinal"},
+                                "value_labels": {"nivel": {"1": "Bajo", "2": "Medio", "3": "Alto"}},
+                                "missing_values": {"peso": ["99"]}}, folder)
+    csv_out = tmp_path / "salida" / "tratado.csv"
+    r = app.export_data({"profile": profile, "destination": str(csv_out)}, folder)
+    assert r["format"] == "CSV" and csv_out.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert csv_out.read_text(encoding="utf-8-sig").splitlines()[2] == "3,,02"
+    with pytest.raises(ValueError, match="origen"):
+        app.export_data({"profile": profile, "destination": str(source)}, folder)
+    with pytest.raises(ValueError, match="temporal"):
+        app.export_data({"profile": profile, "destination": str(app.temporary_root() / "x.csv")}, folder)
+    sav = tmp_path / "tratado.sav"
+    try:
+        app.export_data({"profile": profile, "destination": str(sav)}, folder)
+    except RuntimeError as exc:
+        if "haven" in str(exc):
+            pytest.skip("sin el paquete haven")
+        raise
+    otra = tmp_path / "op2"
+    otra.mkdir()
+    reabierto = app.prepare_data({"data": str(sav)}, otra)
+    assert reabierto["value_labels"]["nivel"] == {"1": "Bajo", "2": "Medio", "3": "Alto"}
+    assert reabierto["n_rows"] == 3 and next(c for c in reabierto["columns"] if c["column"] == "peso")["n_missing"] == 1
+    assert source.read_text(encoding="utf-8") == original
+
+
+class FalsoEndpoint:
+    """Devuelve las respuestas en orden, como haría el modelo."""
+
+    def __init__(self, *respuestas):
+        self.respuestas, self.last_truncated = list(respuestas), False
+
+    def chat(self, system, user):
+        return self.respuestas.pop(0)
+
+
+def test_la_ia_obtiene_todas_las_tablas_spss_en_un_solo_bloque(tmp_path):
+    """Antes el modelo reescribía el cálculo, agotaba sus seis ejecuciones y dejaba sin tablas
+    las ordinales y nominales."""
+    source = tmp_path / "encuesta.csv"
+    source.write_text("edad,salud,sexo,pais\n30.5,1,H,ES\n41.2,3,M,PT\n25.1,2,M,ES\n52.3,3,H,PT\n",
+                      encoding="utf-8")
+    folder = tmp_path / "op"
+    folder.mkdir()
+    profile = app.prepare_data({"data": str(source), "classes": {"salud": "ordinal", "sexo": "nominal"},
+                                "value_labels": {"salud": {"1": "Mala", "2": "Regular", "3": "Buena"}}}, folder)
+    plantilla = dict(app.TEMPLATES)["Descriptivos"]
+    assert "descriptivos_spss()" in plantilla and "descriptivos_spss" in app.SYSTEM
+    backend = FalsoEndpoint("```r\ndescriptivos_spss(c('edad', 'salud', 'sexo'), grupo = 'pais')\n```",
+                            "Las tablas muestran una edad media de 37 años.")
+    request = {"ask": plantilla, "plantilla": "Descriptivos", "profile": profile, "run_r": True,
+               "share_output": True, "packages": [{"package": "stats", "installed": True}]}
+    result = app.converse(request, folder, backend)
+    salida = (folder / "salida_1.txt").read_text(encoding="utf-8")
+    for titulo in ("Estadísticos descriptivos · variables de escala · Total",
+                   "Estadísticos · variables ordinales · pais = ES",
+                   "Estadísticos · variables nominales · pais = PT", "Frecuencias de salud · Total"):
+        assert f"**{titulo}**" in salida, titulo
+    assert "| 3 · Buena | 2 |" in salida
+    assert len(result["scripts"]) == 1 and "### Resultados calculados" in result["answer"]

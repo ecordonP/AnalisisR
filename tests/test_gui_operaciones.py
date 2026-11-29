@@ -910,3 +910,24 @@ def test_valores_perdidos_por_variable_y_globales_en_la_vista_de_variables(windo
     assert peticion["missing_values"] == {"nivel": ["9"]} and peticion["global_missing"] == ["99", "-9"]
     perfil = app.prepare_data(peticion, window.folder)
     assert perfil["missing_applied"] == {"nivel": 1, "peso": 1}
+
+
+def test_guardar_como_exige_aplicar_y_lanza_la_exportacion(window, monkeypatch):
+    import analisisr_ui as ui
+
+    avisos = []
+    monkeypatch.setattr(ui.QMessageBox, "information", lambda *args: avisos.append(args[-1]))
+    source = window.folder / "source.csv"
+    source.write_text("nivel,peso\n1,10.5\n2,12.1\n", encoding="utf-8")
+    window.loaded(app.prepare_data({"data": str(source)}, window.folder))
+    window.applied_request = window.data_request()
+    destino = window.folder.parent / "copia.sav"
+    monkeypatch.setattr(ui.QFileDialog, "getSaveFileName", lambda *a: (str(destino.with_suffix("")), "SPSS (*.sav)"))
+    window.recode.setPlainText("nivel = invertir 1..2")
+    window.save_data_button.click()
+    assert avisos and "Aplica el tratamiento" in avisos[-1] and window.proc is None
+    window.recode.clear()
+    window.save_data_button.click()
+    assert window.proc is not None
+    request = json.loads((window.folder / f"operacion_{window.job:03d}" / "request.json").read_text(encoding="utf-8"))
+    assert request["action"] == "export_data" and request["destination"] == str(destino)

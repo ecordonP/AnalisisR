@@ -1065,6 +1065,17 @@ class Backend:
                 return os.environ[var]
         return None
 
+    def context_tokens(self) -> int | None:
+        """Contexto del modelo que sirve llama-server; los proveedores en la nube no lo informan."""
+        if self.kind != "local":
+            return None
+        try:
+            with urllib.request.urlopen(f"{self.host}/props", timeout=5) as r:
+                n = (json.load(r).get("default_generation_settings") or {}).get("n_ctx")
+        except Exception:                                      # noqa: BLE001
+            return None
+        return n if isinstance(n, int) and n > 0 else None
+
     def probe(self) -> dict:
         self._no_reasoning_options()
         if self.kind == "none":
@@ -1902,7 +1913,8 @@ CHAT_R_PROHIBIDO = (
     "source", "sink", "save.image", "load", "eval", "parse", "deparse<-", "reg.finalizer",
 )
 
-CHAT_R_LIMITE_SALIDA = 12000
+# Las tablas SPSS de muchas variables por grupo superaban 12000 caracteres y llegaban recortadas.
+CHAT_R_LIMITE_SALIDA = 40000
 
 def chat_r_guard(code: str) -> str | None:
     """Motivo por el que NO se ejecuta este código, o `None` si puede correr."""
@@ -2007,6 +2019,53 @@ def diagnose_r() -> dict:
     return result
 
 
+# Tipo de resumen de los descriptivos por nivel de medida; identificadores y texto no se resumen.
+TIPO_RESUMEN = {"continuous": "escala", "ordinal": "ordinal", "binary": "nominal", "nominal": "nominal",
+                "categorical": "nominal", "factor": "nominal"}
+_PROMPTS_R: dict = {}
+
+
+def prompts_r(clave: str) -> str:
+    """Código R compartido de assets/prompts.json (la misma fuente que los prompts)."""
+    if not _PROMPTS_R:
+        raiz = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+        _PROMPTS_R.update(json.loads((raiz / "assets" / "prompts.json").read_text(encoding="utf-8")))
+    return _PROMPTS_R[clave]
+
+
+def r_etiquetas(profile: dict, variables: list[str]) -> str:
+    """`etiquetas` (valores) y `etiquetas_var` (variable) en R para esas variables."""
+    etiquetas = profile.get("value_labels") or {}
+    lista = ", ".join(f"{json.dumps(n)} = c(" + ", ".join(f"{json.dumps(k)} = {json.dumps(v)}"
+                                                       for k, v in etiquetas[n].items()) + ")"
+                      for n in variables if etiquetas.get(n))
+    rotulos = (profile.get("codebook") or {}).get("variable_labels") or {}
+    rotulos = ", ".join(f"{json.dumps(n)} = {json.dumps(rotulos[n])}" for n in variables
+                        if isinstance(rotulos.get(n), str) and rotulos[n].strip())
+    return f"etiquetas <- list({lista})\netiquetas_var <- c({rotulos})\n"
+
+
+def descriptivos_spss_r(prof: dict) -> str:
+    """Define `descriptivos_spss(variables, grupo)` con los tipos y etiquetas del perfil.
+
+    La IA la llama en un bloque en vez de reescribir el cálculo, que agotaba sus ejecuciones.
+    """
+    nombres = [c["column"] for c in prof.get("columns") or [] if isinstance(c, dict) and "column" in c]
+    clase = {c["column"]: c.get("class") for c in prof.get("columns") or [] if isinstance(c, dict) and "column" in c}
+    tipos = ", ".join(f"{json.dumps(n)} = {json.dumps(TIPO_RESUMEN.get(clase[n], 'excluida'))}" for n in nombres)
+    cuerpo = "".join("  " + linea + "\n" for linea in prompts_r("r_descriptivos").splitlines())
+    return (f".tipos_perfil <- c({tipos})\n" + r_etiquetas(prof, nombres)
+            + "descriptivos_spss <- function(variables, grupo = NULL) {\n"
+            "  variables <- as.character(variables)\n"
+            "  faltan <- setdiff(c(variables, grupo), names(dat))\n"
+            "  if (length(faltan)) stop(\"No existen en dat: \", paste(faltan, collapse = \", \"))\n"
+            "  columnas <- match(variables, names(dat))\n"
+            "  tipos <- unname(.tipos_perfil[variables])\n"
+            "  tipos[is.na(tipos)] <- \"escala\"\n"
+            "  grupo_col <- if (is.null(grupo)) 0L else match(grupo, names(dat))\n"
+            + cuerpo + "  invisible(NULL)\n}\n")
+
+
 # Objetos y paquetes que pasan de un bloque correcto al siguiente de la misma consulta.
 # Solo se guardan al final del script: un bloque que falla no deja estado a medias.
 CHAT_STATE_LOAD = ("if (file.exists({p})) {{ load({p}); for (.p in .analizar_paquetes) "
@@ -2040,6 +2099,7 @@ def chat_r_script(code: str, prof: dict, keep: list[str] | None = None, *,
             + "datos <- dat\n"
             + "options(warn = 1, width = 120)\n"
             + CHAT_TABLE_R
+            + descriptivos_spss_r(prof)
             + (CHAT_STATE_LOAD.format(p=json.dumps(str(state))) if state else "")
             + "# --- código del chat ---\n" + code.strip() + "\n"
             + (CHAT_STATE_SAVE.format(p=json.dumps(str(state))) if state else ""))
@@ -2065,7 +2125,8 @@ def r_parse_check(rs: str, path: Path, timeout: int = 30) -> tuple[bool, str]:
 
 def chat_run_r(code: str, prof: dict, rs: str | None, keep: list[str] | None = None,
                timeout: int = 300, temp_dir: Path | None = None, *,
-               text_columns: tuple[int, ...] = (), state: Path | None = None) -> tuple[bool, str]:
+               text_columns: tuple[int, ...] = (), state: Path | None = None,
+               limit: int = CHAT_R_LIMITE_SALIDA) -> tuple[bool, str]:
     """Valida y ejecuta el bloque. Si no es sintácticamente válido, lanza RSyntaxError."""
     if not rs:
         return False, "no hay Rscript en este equipo"
@@ -2084,8 +2145,8 @@ def chat_run_r(code: str, prof: dict, rs: str | None, keep: list[str] | None = N
                           encoding="utf-8")
         out, err, codigo = run_process([rs, str(script)], timeout=timeout, cwd=str(carpeta))
         salida = ((out or "") + ("\n" + err if (err or "").strip() else "")).strip()
-        if len(salida) > CHAT_R_LIMITE_SALIDA:
-            salida = salida[:CHAT_R_LIMITE_SALIDA] + "\n[...salida recortada]"
+        if len(salida) > limit:
+            salida = salida[:limit] + "\n[...salida recortada]"
         return codigo == 0, salida or "(sin salida)"
     finally:
         shutil.rmtree(carpeta, ignore_errors=True)

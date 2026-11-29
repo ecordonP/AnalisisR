@@ -18,7 +18,8 @@ from pathlib import Path
 
 import analisisr_core as engine
 import analisisr_secrets as secrets
-from analisisr_session import SessionWorkspace, configure_temporaries, temporary_file, replace_file
+from analisisr_session import (SessionWorkspace, configure_temporaries, temporary_file, replace_file,
+                               temporary_root)
 
 MANUAL_REASONING_BUDGET = 64000
 ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -111,6 +112,9 @@ def prepare_data(request: dict, folder: Path) -> dict:
         missing = engine.clean_missing_map({**missing, **(request["missing_values"] or {})})
     global_missing = engine.clean_missing(request["global_missing"] if "global_missing" in request
                                           else guardados.get("global_missing"), " globales")
+    # Lo que el perfil cuenta como ausente (-, N/A, null…) va en blanco: R solo reconoce "" y NA,
+    # y sin esto una columna numérica con un guion llegaba a R como texto.
+    rows = [["" if (c or "").strip().lower() in engine.MISSING_VALUES else c for c in fila] for fila in rows]
     rows, missing_applied = engine.apply_missing(header, rows, missing, global_missing)
     rows, recoding = engine.apply_recode(header, rows,
                                         engine.parse_recode(request.get("recode", "")))
@@ -186,6 +190,49 @@ def format_r_output(output: str, ok: bool) -> str:
     return "| Resultado |\n| --- |\n" + "\n".join("| " + line + " |" for line in lines)
 
 
+r_etiquetas = engine.r_etiquetas
+
+
+EXPORT_FORMATS = {".csv": "CSV", ".sav": "SPSS", ".dta": "Stata"}
+
+
+def export_data(request: dict, folder: Path) -> dict:
+    """Copia con los cambios aplicados: la copia de trabajo, con sus etiquetas en SPSS y Stata."""
+    profile = request["profile"]
+    destino = Path(request["destination"]).resolve()
+    formato = destino.suffix.lower()
+    if formato not in EXPORT_FORMATS:
+        raise ValueError("Formato no admitido: guarda como .csv, .sav (SPSS) o .dta (Stata).")
+    # Los datos nunca se modifican en su sitio ni se mezclan con los temporales de la sesión.
+    if destino == Path(profile["source_file"]).resolve():
+        raise ValueError("No se puede sobrescribir el archivo de origen: elige otro nombre.")
+    if destino.is_relative_to(temporary_root().resolve()):
+        raise ValueError("Guarda la copia fuera de la carpeta temporal de trabajo.")
+    origen = Path(profile.get("data_for_r") or profile["file"])
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    with temporary_file(formato) as tmp:
+        if formato == ".csv":
+            # Con BOM, Excel en español abre el UTF-8 con sus tildes.
+            tmp.write_bytes(b"\xef\xbb\xbf" + origen.read_bytes())
+        else:
+            rs = engine.find_rscript()
+            if not rs:
+                raise RuntimeError("Para guardar en formato SPSS o Stata hace falta Rscript.")
+            columnas = [c["column"] for c in profile["columns"]]
+            script = folder / "exportar.R"
+            script.write_text(f"origen <- {json.dumps(str(origen))}\ndestino <- {json.dumps(str(tmp))}\n"
+                              f"formato <- {json.dumps(formato[1:])}\n" + r_etiquetas(profile, columnas)
+                              + PROMPTS["r_exportar"], encoding="utf-8")
+            engine.log(f"PASO: Guardando los datos en formato {EXPORT_FORMATS[formato]}")
+            out, err, code = engine.run_process([rs, str(script)], timeout=request.get("timeout", 300))
+            if code != 0 or "EXPORT_OK" not in out:
+                lineas = (err or out).strip().splitlines()
+                raise RuntimeError("No se pudieron guardar los datos: " + (" | ".join(lineas[-3:]) or "sin detalle de R"))
+        replace_file(tmp, destino)
+    return {"path": str(destino), "format": EXPORT_FORMATS[formato],
+            "n_rows": profile["n_rows"], "n_cols": profile["n_cols"]}
+
+
 def local_descriptives(request: dict, folder: Path) -> dict:
     profile = request["profile"]
     columns = {col["column"]: (index, col["class"])
@@ -201,25 +248,17 @@ def local_descriptives(request: dict, folder: Path) -> dict:
 
     indices = ", ".join(str(columns[name][0]) for name in variables)
     # Tipo de resumen por nivel de medida; identificadores y texto libre no se resumen.
-    resumen = {"continuous": "escala", "ordinal": "ordinal", "binary": "nominal", "nominal": "nominal",
-               "categorical": "nominal", "factor": "nominal"}
-    tipos = ", ".join(json.dumps(resumen.get(columns[name][1], "excluida")) for name in variables)
+    tipos = ", ".join(json.dumps(engine.TIPO_RESUMEN.get(columns[name][1], "excluida")) for name in variables)
     group_index = columns[group][0] if group is not None else 0
     used_columns = variables + ([group] if group is not None else [])
     text_columns = tuple(columns[name][0] for name in used_columns if columns[name][1] != "continuous")
-    etiquetas = profile.get("value_labels") or {}
-    lista = ", ".join(f"{json.dumps(n)} = c(" + ", ".join(f"{json.dumps(k)} = {json.dumps(v)}"
-                                                       for k, v in etiquetas[n].items()) + ")"
-                      for n in variables if etiquetas.get(n))
-    rotulos = (profile.get("codebook") or {}).get("variable_labels") or {}
-    rotulos = ", ".join(f"{json.dumps(n)} = {json.dumps(rotulos[n])}" for n in variables
-                        if isinstance(rotulos.get(n), str) and rotulos[n].strip())
     code = (f"columnas <- c({indices})\ntipos <- c({tipos})\ngrupo_col <- {group_index}L\n"
-            f"etiquetas <- list({lista})\netiquetas_var <- c({rotulos})\n" + PROMPTS["r_descriptivos"])
+            + r_etiquetas(profile, variables) + PROMPTS["r_descriptivos"])
     script = folder / "descriptivos.R"
     script.write_text(engine.chat_r_script(code, profile, text_columns=text_columns), encoding="utf-8")
     engine.log("PASO: Calculando descriptivos en R")
-    ok, output = engine.chat_run_r(code, profile, engine.find_rscript(),
+    # Sin modelo de por medio no hay contexto que proteger: las tablas salen completas.
+    ok, output = engine.chat_run_r(code, profile, engine.find_rscript(), limit=10 ** 9,
                                    timeout=request.get("timeout", 300), temp_dir=folder, text_columns=text_columns)
     (folder / "salida_1.txt").write_text(output, encoding="utf-8")
     title = "Descriptivos en R" if ok else "La ejecución R falló"
@@ -298,6 +337,12 @@ def converse(request: dict, folder: Path, backend=None) -> dict:
     fence_asked = False
     calculated = []
     previos = []  # código de los bloques que terminaron sin error
+    # Cada salida de R puede ocupar hasta una cuarta parte del contexto del modelo (unos 4
+    # caracteres por token); sin contexto conocido, el límite fijo.
+    contexto = getattr(backend, "context_tokens", lambda: None)()
+    limite = max(engine.CHAT_R_LIMITE_SALIDA, contexto or 0)
+    if contexto:
+        engine.log(f"Contexto del modelo: {contexto} tokens; salida de R hasta {limite} caracteres por bloque")
 
     def finish(answer):
         answer = unfence_tables(answer)
@@ -395,7 +440,7 @@ def converse(request: dict, folder: Path, backend=None) -> dict:
         inicio = _time.perf_counter()
         try:
             ok, output = engine.chat_run_r(code, profile, rs, timeout=request.get("timeout", 300),
-                                           temp_dir=folder, state=folder / "estado_r.RData")
+                                           temp_dir=folder, state=folder / "estado_r.RData", limit=limite)
             engine.log(f"PASO: R terminó en {_time.perf_counter() - inicio:.1f} s; "
                        + ("la salida permanece local" if not request.get("share_output", False)
                           else "enviando sus resultados para interpretarlos" if ok
@@ -458,6 +503,8 @@ def worker(request_path: Path) -> int:
         action = request["action"]
         if action == "profile":
             result = prepare_data(request, folder)
+        elif action == "export_data":
+            result = export_data(request, folder)
         elif action == "diagnose":
             result = engine.diagnose_r()
         elif action == "selftest":
@@ -688,8 +735,13 @@ def create_window():
             self.global_missing_button.setObjectName("global_missing")
             self.global_missing_button.setToolTip("Hasta 5 códigos que cuentan como ausentes en todas las variables.")
             self.global_missing_button.clicked.connect(self.edit_global_missing)
+            self.save_data_button = ui.QPushButton("Guardar como…")
+            self.save_data_button.setObjectName("save_data_as")
+            self.save_data_button.setToolTip("Copia de los datos con los cambios aplicados, en CSV, SPSS o Stata.")
+            self.save_data_button.clicked.connect(self.save_data_as)
             acciones.addWidget(apply_button)
             acciones.addWidget(self.global_missing_button)
+            acciones.addWidget(self.save_data_button)
             acciones.addStretch()
             layout.addLayout(acciones)
             hint = ui.QLabel("Las transformaciones afectan a una copia. Los originales se conservan. "
@@ -1513,6 +1565,36 @@ def create_window():
             if self.global_missing is not None:
                 request["global_missing"] = list(self.global_missing)
             return request
+
+        def save_data_as(self):
+            """Guarda la copia de trabajo, ya aplicada, sin tocar el archivo de origen."""
+            if self.proc:
+                return
+            if not self.profile:
+                ui.QMessageBox.information(self, "Guardar como", "Importa un archivo antes de guardarlo.")
+                return
+            try:
+                pendiente = self.data_request() != self.applied_request
+            except ValueError as exc:
+                ui.QMessageBox.information(self, "Guardar como", str(exc))
+                return
+            if pendiente:
+                ui.QMessageBox.information(self, "Guardar como", "Aplica el tratamiento y la selección antes de "
+                                           "guardar: se guarda lo que muestran las vistas.")
+                return
+            origen = Path(self.profile["source_file"])
+            filtros = {"CSV UTF-8 (*.csv)": ".csv", "SPSS (*.sav)": ".sav", "Stata (*.dta)": ".dta"}
+            name, elegido = ui.QFileDialog.getSaveFileName(
+                self, "Guardar datos como", str(origen.with_name(origen.stem + "_tratado.csv")), ";;".join(filtros))
+            if not name:
+                return
+            destino = Path(name)
+            if destino.suffix.lower() not in filtros.values():
+                destino = destino.with_suffix(filtros.get(elegido, ".csv"))
+            self.start("export_data", {"profile": self.profile, "destination": str(destino),
+                                       "timeout": self.timeout.value()},
+                       lambda r: self.statusBar().showMessage(
+                           f"Datos guardados en {r['format']}: {r['path']} ({r['n_rows']} filas, {r['n_cols']} variables)"))
 
         def apply_data(self):
             try:
