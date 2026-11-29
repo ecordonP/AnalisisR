@@ -121,3 +121,21 @@ def test_anterior_error_de_sintaxis_no_permite_simular_un_calculo(data):
                            "run_r": True, "share_output": False}, folder, backend)
     assert "No se ejecutó" in result["answer"]
     assert not list(folder.glob("salida_*.txt"))
+
+
+@pytest.mark.skipif(not app.engine.find_rscript(), reason="sin Rscript")
+def test_una_funcion_inexistente_propone_el_nombre_correcto(tmp_path):
+    """El modelo escribía mice::md_pattern y repetía el error hasta agotar las revisiones."""
+    _, errores = app.engine.check_r_calls(app.engine.find_rscript(), "x <- stats::sdd(1:3)", set(), tmp_path)
+    assert errores == ["Función no disponible: stats::sdd. Quizá quieras usar: stats::sd"]
+    _, errores = app.engine.check_r_calls(app.engine.find_rscript(), "x <- stats::zzqqxxyy(1)", set(), tmp_path)
+    assert errores == ["Función no disponible: stats::zzqqxxyy"]
+
+
+@pytest.mark.skipif(not app.engine.find_rscript(), reason="sin Rscript")
+def test_un_calculo_largo_de_r_avisa_de_que_sigue_vivo(capsys):
+    """Sin aviso, un bloque de R lento parecía un cuelgue del endpoint."""
+    out, _, code = app.engine.run_process([app.engine.find_rscript(), "-e", "Sys.sleep(2.5); cat('fin')"],
+                                          timeout=30, heartbeat=1)
+    assert code == 0 and out == "fin"
+    assert capsys.readouterr().out.count("PASO: R sigue calculando") == 2

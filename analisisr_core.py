@@ -1504,8 +1504,10 @@ def run_process(cmd: list[str], timeout: int = 600, **kw) -> tuple[str, str, int
     """`subprocess.run` con registro del hijo, timeout y muerte en cascada.
 
     Devuelve (stdout, stderr, código). En timeout devuelve código -1 tras matar el árbol.
+    Con `heartbeat` (segundos), anuncia en el registro que el proceso sigue vivo.
     """
     _instalar_limpieza()
+    heartbeat = kw.pop("heartbeat", 0)
     # Popen no tiene `capture_output`: se traduce a las tuberías equivalentes.
     if kw.pop("capture_output", True):
         kw.setdefault("stdout", subprocess.PIPE)
@@ -1520,8 +1522,19 @@ def run_process(cmd: list[str], timeout: int = 600, **kw) -> tuple[str, str, int
     _HIJOS.add(proc)
     try:
         try:
-            out, err = proc.communicate(timeout=timeout)
-            return (out or ""), (err or ""), proc.returncode
+            inicio = time.monotonic()
+            while True:
+                restante = timeout - (time.monotonic() - inicio)
+                try:
+                    # communicate() admite reintentos tras TimeoutExpired sin perder la salida.
+                    out, err = proc.communicate(timeout=max(0.1, min(heartbeat, restante)) if heartbeat else timeout)
+                    return (out or ""), (err or ""), proc.returncode
+                except subprocess.TimeoutExpired:
+                    transcurrido = time.monotonic() - inicio
+                    if not heartbeat or transcurrido >= timeout:
+                        raise
+                    # Sin este aviso, un cálculo largo de R parecía un cuelgue del endpoint.
+                    log(f"PASO: R sigue calculando ({int(transcurrido)} s de {timeout} s como máximo)")
         except subprocess.TimeoutExpired:
             kill_tree(proc.pid)
             try:
@@ -1772,11 +1785,27 @@ if (revisar) {
         id <- superior
       }
     }
+    # Sin el nombre correcto el modelo repetía el mismo error hasta agotar las revisiones
+    # (mice::md_pattern por mice::md.pattern): se proponen los exportados más parecidos.
+    parecidas <- function(topico) {
+      partes <- strsplit(topico, ":::?")[[1]]
+      if (length(partes) != 2 || !requireNamespace(partes[1], quietly = TRUE)) return("")
+      todas <- getNamespaceExports(partes[1])
+      clave <- function(x) gsub("[._]", "", tolower(x))
+      cand <- todas[clave(todas) == clave(partes[2])]
+      if (!length(cand)) {
+        distancia <- adist(partes[2], todas)[1, ]
+        cerca <- distancia <= max(1, round(nchar(partes[2]) / 4))
+        cand <- todas[cerca][order(distancia[cerca])]
+      }
+      cand <- head(unique(cand), 5)
+      if (length(cand)) paste0(". Quizá quieras usar: ", paste0(partes[1], "::", cand, collapse = ", ")) else ""
+    }
     revisar_llamada <- function(topico, call, omisible) {
       topicos <<- c(topicos, topico)
       f <- obtener(topico)
       if (!is.function(f)) {
-        if (!is.null(f) || !omisible) avisar(paste("Función no disponible:", topico))
+        if (!is.null(f) || !omisible) avisar(paste0("Función no disponible: ", topico, parecidas(topico)))
         return(invisible(NULL))
       }
       argumentos <- call$text[call$token == "SYMBOL_SUB"]
@@ -2063,6 +2092,22 @@ def descriptivos_spss_r(prof: dict) -> str:
             "  tipos <- unname(.tipos_perfil[variables])\n"
             "  tipos[is.na(tipos)] <- \"escala\"\n"
             "  grupo_col <- if (is.null(grupo)) 0L else match(grupo, names(dat))\n"
+            + cuerpo + "  invisible(NULL)\n}\n" + correlaciones_pares_r(prof))
+
+
+def correlaciones_pares_r(prof: dict) -> str:
+    """Define `correlaciones_pares(variables)`: el método de cada par y sus tablas, sin que la IA
+    reescriba el procedimiento, que agotaba sus ejecuciones al juntar resultados de cor.test."""
+    clases = ", ".join(f"{json.dumps(c['column'])} = {json.dumps(c.get('class') or 'text')}"
+                       for c in prof.get("columns") or [] if isinstance(c, dict) and "column" in c)
+    cuerpo = "".join("  " + linea + "\n" for linea in prompts_r("r_correlaciones").splitlines())
+    return (f".clases_perfil <- c({clases})\n"
+            "correlaciones_pares <- function(variables) {\n"
+            "  variables <- unique(as.character(variables))\n"
+            "  faltan <- setdiff(variables, names(dat))\n"
+            "  if (length(faltan)) stop(\"No existen en dat: \", paste(faltan, collapse = \", \"))\n"
+            "  if (length(variables) < 2) stop(\"Se necesitan al menos dos variables\")\n"
+            "  clases <- as.list(setNames(ifelse(is.na(.clases_perfil[variables]), \"text\", .clases_perfil[variables]), variables))\n"
             + cuerpo + "  invisible(NULL)\n}\n")
 
 
@@ -2143,7 +2188,7 @@ def chat_run_r(code: str, prof: dict, rs: str | None, keep: list[str] | None = N
         script = carpeta / "chat.R"
         script.write_text(chat_r_script(code, prof, keep, text_columns=text_columns, state=state),
                           encoding="utf-8")
-        out, err, codigo = run_process([rs, str(script)], timeout=timeout, cwd=str(carpeta))
+        out, err, codigo = run_process([rs, str(script)], timeout=timeout, cwd=str(carpeta), heartbeat=30)
         salida = ((out or "") + ("\n" + err if (err or "").strip() else "")).strip()
         if len(salida) > limit:
             salida = salida[:limit] + "\n[...salida recortada]"

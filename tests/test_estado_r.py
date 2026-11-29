@@ -59,3 +59,38 @@ def test_el_script_conservado_acumula_los_bloques_correctos(tmp_path):
     final = (folder / "analisis_2.R").read_text(encoding="utf-8")
     assert "m <- lm(y ~ x, dat)" in final and "coef(m)" in final and "estado_r" not in final
     assert json.loads((folder / "salida_2.txt").read_text(encoding="utf-8").strip()) == 2.5
+
+
+class Grabador(Falso):
+    """Como Falso, y además guarda el contexto que recibe en cada consulta."""
+
+    def __init__(self, respuestas):
+        super().__init__(respuestas)
+        self.contextos = []
+
+    def chat(self, system, user):
+        self.contextos.append(user)
+        return super().chat(system, user)
+
+
+def test_el_contexto_solo_lleva_lo_relevante_de_los_errores(tmp_path):
+    """Un bloque con miles de avisos llevaba 150000 caracteres al contexto y cada reintento
+    arrastraba todos los anteriores."""
+    fuente = tmp_path / "origen.csv"
+    fuente.write_text("x,y\n1,2\n2,4\n3,7\n", encoding="utf-8")
+    folder = tmp_path / "operacion"
+    folder.mkdir()
+    profile = app.prepare_data({"data": str(fuente)}, folder)
+    request = {"ask": "pendiente", "profile": profile, "run_r": True, "share_output": True,
+               "packages": [{"package": "stats", "installed": True}]}
+    ruido = "```r\nfor (i in 1:3000) cat('AVISO REPETIDO', i, '\n')\nstop('fallo PRIMERO')\n```"
+    backend = Grabador([ruido, "```r\nstop('fallo SEGUNDO')\n```", "```r\ncat('pendiente 2,5')\n```", "Listo."])
+    app.converse(request, folder, backend)
+    _, tras_primero, tras_segundo, tras_bien = backend.contextos
+    assert "fallo PRIMERO" in tras_primero and "caracteres omitidos de la salida del error" in tras_primero
+    assert len(tras_primero) - len(backend.contextos[0]) < 6000, "el error va recortado"
+    # El primer fallo superado queda en una línea de resumen; el código del segundo sí va entero.
+    assert "INTENTO ANTERIOR FALLIDO EN R (bloque 1)" in tras_segundo and "AVISO REPETIDO 2999" not in tras_segundo
+    assert "stop('fallo SEGUNDO')" in tras_segundo
+    assert "INTENTO ANTERIOR FALLIDO EN R (bloque 2)" in tras_bien and "stop('fallo SEGUNDO')" not in tras_bien
+    assert "pendiente 2,5" in tras_bien

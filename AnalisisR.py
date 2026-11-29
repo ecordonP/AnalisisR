@@ -266,6 +266,15 @@ def local_descriptives(request: dict, folder: Path) -> dict:
             "scripts": [str(script)]}
 
 
+def recorte_error(output: str, cabeza: int = 800, cola: int = 3000) -> str:
+    """Lo que identifica un error: su principio y su final. Un bloque que falla tras miles de
+    avisos llevaba 150000 caracteres al contexto sin aportar nada para corregirlo."""
+    if len(output) <= cabeza + cola + 200:
+        return output
+    return (output[:cabeza] + f"\n[...{len(output) - cabeza - cola} caracteres omitidos de la salida del error...]\n"
+            + output[-cola:])
+
+
 def converse(request: dict, folder: Path, backend=None) -> dict:
     backend = backend or make_backend(request)
     rs = engine.find_rscript()
@@ -337,6 +346,22 @@ def converse(request: dict, folder: Path, backend=None) -> dict:
     fence_asked = False
     calculated = []
     previos = []  # código de los bloques que terminaron sin error
+    # Del último intento fallido aún en el contexto: (posición, entradas, resumen). Al llegar el
+    # siguiente intento se sustituye por su resumen: reenviar cada fallo superado no aporta nada.
+    fallo = None
+
+    def olvidar_fallo():
+        nonlocal fallo
+        if fallo:
+            posicion, entradas, resumen = fallo
+            context[posicion:posicion + entradas] = [resumen]
+            fallo = None
+
+    def anotar_fallo(entradas, resumen):
+        nonlocal fallo
+        olvidar_fallo()
+        fallo = (len(context), len(entradas), resumen)
+        context.extend(entradas)
     # Cada salida de R puede ocupar hasta una cuarta parte del contexto del modelo (unos 4
     # caracteres por token); sin contexto conocido, el límite fijo.
     contexto = getattr(backend, "context_tokens", lambda: None)()
@@ -428,8 +453,9 @@ def converse(request: dict, folder: Path, backend=None) -> dict:
                 if help_rounds >= 3:
                     return incomplete("Se alcanzó el límite de revisiones de la API de R.")
                 help_rounds += 1
-                context.extend(["ASISTENTE:\n" + code, "El bloque aún no se ha ejecutado. Corrige estas "
-                                "incompatibilidades usando la documentación de R y devuelve un bloque R:\n" + last_api_error])
+                anotar_fallo(["ASISTENTE:\n" + code, "El bloque aún no se ha ejecutado. Corrige estas "
+                              "incompatibilidades usando la documentación de R y devuelve un bloque R:\n" + last_api_error],
+                             "INTENTO ANTERIOR NO EJECUTADO por incompatibilidades con la API: " + last_api_error[:300])
                 continue
         last_api_error = None
         r_attempts += 1
@@ -456,7 +482,7 @@ def converse(request: dict, folder: Path, backend=None) -> dict:
                 return finish("No se ejecutó el último código R: sigue conteniendo un error de sintaxis.\n\n"
                               + "```text\n" + last_syntax_error + "\n```")
             # El analizador no evalúa el código: este diagnóstico no contiene salida de los datos.
-            context.extend(["ASISTENTE:\n" + code,
+            anotar_fallo(["ASISTENTE:\n" + code,
                             "ERROR DE SINTAXIS (detectado sin ejecutar ni leer datos):\n" + last_syntax_error,
                             # Reenviar el mismo bloque enorme agota los tres intentos: el error
                             # siempre aparece en una función anónima larga dentro de otra llamada.
@@ -464,7 +490,8 @@ def converse(request: dict, folder: Path, backend=None) -> dict:
                             "corto y simple que el anterior: deja solo lo que falte por calcular, "
                             "parte las funciones anónimas largas en pasos con nombre y revisa las "
                             "llaves y las comas alrededor de la línea indicada. No se ha ejecutado "
-                            "este código y no hay resultados que interpretar."])
+                            "este código y no hay resultados que interpretar."],
+                         "INTENTO ANTERIOR CON ERROR DE SINTAXIS: " + last_syntax_error[:300])
             continue
         last_syntax_error = None
         syntax_errors = 0
@@ -482,16 +509,23 @@ def converse(request: dict, folder: Path, backend=None) -> dict:
                     "La salida permanece local. Activa su envío si deseas una interpretación por IA.",
                     "scripts": scripts,
                     "context_answer": "Se ejecutó R; la salida se conservó sólo localmente."}
-        context.extend(["ASISTENTE:\n" + code,
-                        f"SALIDA R ({'OK' if ok else 'ERROR'}):\n{output}",
-                        # Sin esta aclaración el modelo cerraba el turno dejando los diagnósticos
-                        # anunciados como pendientes: creía que ya no podía enviar más código.
-                        "Si falló, devuelve código corregido. Si la petición pide cálculos que esta "
-                        "salida todavía no contiene, devuelve otro bloque R con los que falten, "
-                        "siempre dentro de una cerca ```r, porque sin ella no se ejecuta: "
-                        f"quedan {6 - r_attempts} ejecuciones disponibles. Interpreta la salida sin "
-                        "bloque R solo cuando no quede nada por calcular, y entonces no anuncies "
-                        "ninguna prueba como pendiente. No inventes cifras."])
+        entradas = ["ASISTENTE:\n" + code,
+                    f"SALIDA R ({'OK' if ok else 'ERROR'}):\n{output if ok else recorte_error(output)}",
+                    # Sin esta aclaración el modelo cerraba el turno dejando los diagnósticos
+                    # anunciados como pendientes: creía que ya no podía enviar más código.
+                    "Si falló, devuelve código corregido. Si la petición pide cálculos que esta "
+                    "salida todavía no contiene, devuelve otro bloque R con los que falten, "
+                    "siempre dentro de una cerca ```r, porque sin ella no se ejecuta: "
+                    f"quedan {6 - r_attempts} ejecuciones disponibles. Interpreta la salida sin "
+                    "bloque R solo cuando no quede nada por calcular, y entonces no anuncies "
+                    "ninguna prueba como pendiente. No inventes cifras."]
+        if ok:
+            # Un bloque correcto deja el intento fallido anterior en su resumen y su salida completa.
+            olvidar_fallo()
+            context.extend(entradas)
+        else:
+            cola = " ".join(output.strip().splitlines()[-3:])[:300]
+            anotar_fallo(entradas, f"INTENTO ANTERIOR FALLIDO EN R (bloque {r_attempts}): {cola}")
     raise RuntimeError("No se obtuvo respuesta.")
 
 
@@ -598,6 +632,11 @@ def create_window():
             about_menu = self.menuBar().addMenu("Acerca de")
             about_action = about_menu.addAction("Acerca de AnalizaR Desktop…", self.show_about)
             about_action.setObjectName("about_app")
+            # Indicador de actividad en el propio mensaje de la barra, donde se mira: sin él, un
+            # cálculo largo de R parecía un programa colgado.
+            self.spinner_timer = ui.QTimer(self)
+            self.spinner_timer.timeout.connect(self.tick_spinner)
+            self.busy_since = None
             self.load_endpoint()
             self.statusBar().showMessage(f"Sesión local: {self.folder}")
             self.update_r_state()
@@ -1700,6 +1739,10 @@ def create_window():
                 lines.append(f"Error: {error}")
             if result.get("n_ctx") is not None:
                 lines.append(f"Ventana de contexto: {result['n_ctx']} tokens")
+            # En local, Máx. tokens toma la ventana de contexto que informa el servidor.
+            if not error and kind == "local" and isinstance(result.get("n_ctx"), int) and result["n_ctx"] > 0:
+                self.tokens.setValue(min(result["n_ctx"], self.tokens.maximum()))
+                lines.append(f"Máx. tokens ajustado a la ventana de contexto: {self.tokens.value()}")
             if models:
                 lines.append("Modelos disponibles: " + ", ".join(models))
             if result.get("warning"):
@@ -1745,6 +1788,9 @@ def create_window():
                 for item in self.session_actions + [self.diagnose_action, self.export_button]:
                     item.setEnabled(False)
                 self.statusBar().showMessage("Operación en curso…")
+                self.busy_since = _time.monotonic()
+                self.tick_spinner()
+                self.spinner_timer.start(120)
                 if getattr(sys, "frozen", False):
                     worker_name = "AnalizaRWorker.exe" if sys.platform.startswith("win") else "AnalizaRWorker"
                     program = str(Path(sys.executable).with_name(worker_name))
@@ -1763,11 +1809,23 @@ def create_window():
                 if self.proc is None:
                     self.clean_temporaries()
 
+        def tick_spinner(self):
+            # ◐◓◑◒ están en cualquier fuente habitual; los caracteres braille no siempre.
+            marcos = "◐◓◑◒"
+            transcurrido = int(_time.monotonic() - self.busy_since) if self.busy_since is not None else 0
+            self.statusBar().showMessage(f"{marcos[int(_time.monotonic() * 6) % len(marcos)]} "
+                                         f"Operación en curso… {transcurrido} s")
+
+        def stop_spinner(self):
+            self.spinner_timer.stop()
+            self.busy_since = None
+
         def finished(self, folder, code, callback, request, error=""):
             if self.proc is None:
                 return
             self.proc.deleteLater()
             self.proc = None
+            self.stop_spinner()
             if self.closing:
                 return
             for page in self.locked_pages:

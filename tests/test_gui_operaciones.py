@@ -931,3 +931,23 @@ def test_guardar_como_exige_aplicar_y_lanza_la_exportacion(window, monkeypatch):
     assert window.proc is not None
     request = json.loads((window.folder / f"operacion_{window.job:03d}" / "request.json").read_text(encoding="utf-8"))
     assert request["action"] == "export_data" and request["destination"] == str(destino)
+
+
+def test_probar_un_modelo_local_ajusta_max_tokens_a_su_contexto(window):
+    window.provider.setCurrentIndex(window.provider.findData("local"))
+    window.tokens.setValue(64000)
+    window.show_probe({"kind": "local", "host": "http://127.0.0.1:8090", "n_ctx": 131072})
+    assert window.tokens.value() == 131072
+    assert "Máx. tokens ajustado a la ventana de contexto: 131072" in window.probe_result.toPlainText()
+    window.tokens.setValue(64000)
+    window.show_probe({"kind": "openai", "host": "https://api.openai.com/v1", "n_ctx": 128000})
+    assert window.tokens.value() == 64000, "solo en local"
+
+
+def test_el_indicador_de_actividad_gira_durante_la_operacion_y_desaparece_al_terminar(window):
+    window.start("diagnose", {}, lambda result: None)
+    assert window.spinner_timer.isActive()
+    mensaje = window.statusBar().currentMessage()
+    assert mensaje[0] in "◐◓◑◒" and "Operación en curso… 0 s" in mensaje
+    cerrar(window, "ok")
+    assert not window.spinner_timer.isActive() and "Operación en curso" not in window.statusBar().currentMessage()

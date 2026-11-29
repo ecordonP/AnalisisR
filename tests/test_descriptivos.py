@@ -175,3 +175,32 @@ def test_la_ia_obtiene_todas_las_tablas_spss_en_un_solo_bloque(tmp_path):
         assert f"**{titulo}**" in salida, titulo
     assert "| 3 · Buena | 2 |" in salida
     assert len(result["scripts"]) == 1 and "### Resultados calculados" in result["answer"]
+
+
+def test_la_ia_obtiene_las_correlaciones_por_pares_en_un_solo_bloque(tmp_path):
+    """Antes el modelo juntaba a mano resultados de cor.test de distinta forma y agotaba sus ejecuciones."""
+    import random
+
+    random.seed(3)
+    filas = ["x,y,nivel,sexo,pais"]
+    for _ in range(60):
+        x = random.gauss(0, 1)
+        filas.append(f"{x:.3f},{0.6 * x + random.gauss(0, 1):.3f},{random.randint(1, 4)},{random.randint(0, 1)},"
+                     f"{random.choice(['ES', 'PT', 'FR'])}")
+    source = tmp_path / "corr.csv"
+    source.write_text("\n".join(filas) + "\n", encoding="utf-8")
+    folder = tmp_path / "op"
+    folder.mkdir()
+    profile = app.prepare_data({"data": str(source), "classes": {"nivel": "ordinal", "pais": "nominal"}}, folder)
+    assert "correlaciones_pares()" in dict(app.TEMPLATES)["Correlación"]
+    backend = FalsoEndpoint("```r\ncorrelaciones_pares(c('x', 'y', 'nivel', 'sexo', 'pais'))\n```",
+                            "La asociación entre x e y es moderada.")
+    request = {"ask": dict(app.TEMPLATES)["Correlación"], "plantilla": "Correlación", "profile": profile,
+               "run_r": True, "share_output": True, "packages": [{"package": "stats", "installed": True}]}
+    result = app.converse(request, folder, backend)
+    salida = (folder / "salida_1.txt").read_text(encoding="utf-8")
+    assert "**Correlaciones por pares (casos completos de cada par)**" in salida and "**Matriz de correlaciones**" in salida
+    assert "| x | sexo | Pearson (punto-biserial) |" in salida
+    assert "| nivel | sexo | Kendall (tau-b) |" in salida
+    assert "| x | pais | no calculada |" in salida and "| sexo | pais | V de Cramér |" in salida
+    assert "10 pares posibles" in salida and len(result["scripts"]) == 1
