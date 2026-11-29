@@ -6,6 +6,8 @@ Aplicación independiente con módulos propios situados junto a este archivo.
 from __future__ import annotations
 
 import csv
+import io
+import itertools
 import json
 import time as _time
 import re
@@ -101,6 +103,15 @@ def prepare_data(request: dict, folder: Path) -> dict:
     recuperados = original.get("class_overrides")
     classes = {c["column"]: c["class"] for c in original["columns"]}
     classes.update(request.get("classes", {}))
+    # Valores perdidos de los metadatos, con los pedidos encima; se aplican antes de recodificar,
+    # sobre los códigos del archivo, y así todos los análisis los ven como ausentes.
+    guardados = engine.load_metadata(source)
+    missing = engine.clean_missing_map(guardados.get("missing_values"))
+    if "missing_values" in request:
+        missing = engine.clean_missing_map({**missing, **(request["missing_values"] or {})})
+    global_missing = engine.clean_missing(request["global_missing"] if "global_missing" in request
+                                          else guardados.get("global_missing"), " globales")
+    rows, missing_applied = engine.apply_missing(header, rows, missing, global_missing)
     rows, recoding = engine.apply_recode(header, rows,
                                         engine.parse_recode(request.get("recode", "")))
     collapsing = []
@@ -124,10 +135,20 @@ def prepare_data(request: dict, folder: Path) -> dict:
                    recoding=recoding, collapsing=collapsing, binarizing=binarizing)
     if recuperados:
         profile["metadata_applied"] = recuperados
-    # Los tipos declarados por el usuario se conservan junto a los datos para reimportarlos.
-    if request.get("classes"):
+    # Etiquetas de valores sobre los códigos de la copia de trabajo; las pedidas mandan por variable.
+    labels = engine.clean_value_labels(engine.load_metadata(source).get("value_labels"))
+    labels = {**engine.clean_value_labels((profile.get("codebook") or {}).get("value_labels")), **labels}
+    if "value_labels" in request:
+        labels = engine.clean_value_labels({**labels, **{c: v for c, v in (request["value_labels"] or {}).items()}})
+        labels = {c: v for c, v in labels.items() if (request["value_labels"] or {}).get(c, v)}
+    profile["value_labels"] = {c: v for c, v in labels.items() if c in selected}
+    profile.update(missing_values={c: v for c, v in missing.items() if c in selected},
+                   global_missing=global_missing, missing_applied=missing_applied)
+    # Tipos, etiquetas y valores perdidos declarados se conservan junto a los datos.
+    if (request.get("classes") or "value_labels" in request or "missing_values" in request
+            or "global_missing" in request):
         try:
-            profile["metadata_file"] = str(engine.save_metadata(source, classes))
+            profile["metadata_file"] = str(engine.save_metadata(source, classes, labels, missing, global_missing))
         except OSError as exc:
             profile["metadata_error"] = f"No se pudieron guardar los metadatos: {exc}"
     write_json(folder / "profile.json", profile)
@@ -179,52 +200,22 @@ def local_descriptives(request: dict, folder: Path) -> dict:
         raise ValueError("Selecciona variables válidas y una variable de agrupación distinta.")
 
     indices = ", ".join(str(columns[name][0]) for name in variables)
-    categorical = ", ".join(str(i) for i, name in enumerate(variables, 1)
-                            if columns[name][1] in {"binary", "nominal", "ordinal", "categorical", "factor"})
-    noncontinuous = ", ".join(str(i) for i, name in enumerate(variables, 1)
-                              if columns[name][1] != "continuous")
+    # Tipo de resumen por nivel de medida; identificadores y texto libre no se resumen.
+    resumen = {"continuous": "escala", "ordinal": "ordinal", "binary": "nominal", "nominal": "nominal",
+               "categorical": "nominal", "factor": "nominal"}
+    tipos = ", ".join(json.dumps(resumen.get(columns[name][1], "excluida")) for name in variables)
     group_index = columns[group][0] if group is not None else 0
     used_columns = variables + ([group] if group is not None else [])
     text_columns = tuple(columns[name][0] for name in used_columns if columns[name][1] != "continuous")
-    code = rf"""
-if (.Platform$OS.type == "windows")
-  invisible(Sys.setlocale("LC_CTYPE", ".UTF-8"))
-variables <- dat[, c({indices}), drop=FALSE]
-no_continuas <- as.integer(c({noncontinuous}))
-categoricas <- as.integer(c({categorical}))
-resumir <- function(filas, grupo) {{
-  datos_grupo <- variables[filas, , drop=FALSE]
-  resumen <- descriptivos(datos_grupo)
-  con_datos <- no_continuas[colSums(!is.na(datos_grupo[no_continuas])) > 0]
-  resumen$Observaciones[con_datos] <- rep("Variable no continua", length(con_datos))
-  tabla(data.frame(Grupo=grupo, resumen, check.names=FALSE))
-  frecuencias <- lapply(names(datos_grupo[categoricas]), function(nombre) {{
-    recuento <- table(datos_grupo[[nombre]])
-    if (!length(recuento)) return(NULL)
-    data.frame(Grupo=grupo, Variable=nombre, Categoria=names(recuento),
-      Frecuencia=as.integer(recuento), Porcentaje=round(100 * as.numeric(recuento) / sum(recuento), 2))
-  }})
-  frecuencias <- do.call(rbind, frecuencias)
-  if (!is.null(frecuencias)) {{
-    names(frecuencias)[3] <- "Categor\u00eda"
-    cat("\nPorcentajes sobre valores v\u00e1lidos.\n\n")
-    tabla(frecuencias)
-  }}
-}}
-
-resumir(seq_len(nrow(dat)), "Total")
-if ({group_index} > 0L) {{
-  grupo <- dat[[{group_index}]]
-  for (nivel in unique(grupo[!is.na(grupo)])) {{
-    cat("\n")
-    resumir(which(!is.na(grupo) & grupo == nivel), paste("Nivel", nivel))
-  }}
-  if (anyNA(grupo)) {{
-    cat("\n")
-    resumir(which(is.na(grupo)), "Grupo ausente")
-  }}
-}}
-"""
+    etiquetas = profile.get("value_labels") or {}
+    lista = ", ".join(f"{json.dumps(n)} = c(" + ", ".join(f"{json.dumps(k)} = {json.dumps(v)}"
+                                                       for k, v in etiquetas[n].items()) + ")"
+                      for n in variables if etiquetas.get(n))
+    rotulos = (profile.get("codebook") or {}).get("variable_labels") or {}
+    rotulos = ", ".join(f"{json.dumps(n)} = {json.dumps(rotulos[n])}" for n in variables
+                        if isinstance(rotulos.get(n), str) and rotulos[n].strip())
+    code = (f"columnas <- c({indices})\ntipos <- c({tipos})\ngrupo_col <- {group_index}L\n"
+            f"etiquetas <- list({lista})\netiquetas_var <- c({rotulos})\n" + PROMPTS["r_descriptivos"])
     script = folder / "descriptivos.R"
     script.write_text(engine.chat_r_script(code, profile, text_columns=text_columns), encoding="utf-8")
     engine.log("PASO: Calculando descriptivos en R")
@@ -667,8 +658,19 @@ def create_window():
             row.addWidget(browse)
             row.addWidget(self.recent)
             layout.addLayout(row)
-            self.table = ui._table(["Usar / Variable", "Tipo", "Ausentes", "Media", "DE"])
-            layout.addWidget(self.table, 1)
+            # La columna de etiquetas va al final: el resto del código accede por posición.
+            self.table = ui._table(["Usar / Variable", "Tipo", "Ausentes", "Media", "DE", "Etiquetas de valores",
+                                   "Etiqueta de la variable", "Valores perdidos"])
+            self.preview = ui._table([])
+            self.views = ui.QTabWidget()
+            self.views.setObjectName("data_views")
+            self.views.addTab(self.table, "Vista de variables")
+            self.views.addTab(self.preview, "Vista previa de datos")
+            self.views.currentChanged.connect(lambda _: self.refresh_preview())
+            layout.addWidget(self.views, 1)
+            self.value_labels = {}
+            self.missing_values = {}
+            self.global_missing = None
             self.recode = ui.QPlainTextEdit()
             self.recode.setPlaceholderText("Recodificación, una regla por línea:\nx2 = invertir 1..5\n"
                                            "grupo = 1,2 -> 1; 3,4 -> 2; resto -> NA")
@@ -679,9 +681,17 @@ def create_window():
             self.collapse.setPrefix("Fusionar categorías ordinales con menos de: ")
             self.collapse.setSpecialValueText("Sin fusión de categorías")
             layout.addWidget(self.collapse)
+            acciones = ui.QHBoxLayout()
             apply_button = ui.QPushButton("Aplicar tratamiento y selección")
             apply_button.clicked.connect(self.apply_data)
-            layout.addWidget(apply_button, 0, ui.Qt.AlignLeft)
+            self.global_missing_button = ui.QPushButton("Valores perdidos globales…")
+            self.global_missing_button.setObjectName("global_missing")
+            self.global_missing_button.setToolTip("Hasta 5 códigos que cuentan como ausentes en todas las variables.")
+            self.global_missing_button.clicked.connect(self.edit_global_missing)
+            acciones.addWidget(apply_button)
+            acciones.addWidget(self.global_missing_button)
+            acciones.addStretch()
+            layout.addLayout(acciones)
             hint = ui.QLabel("Las transformaciones afectan a una copia. Los originales se conservan. "
                             "Aplicar limpia el chat para evitar mezclar resultados de datos diferentes.")
             hint.setWordWrap(True)
@@ -1130,6 +1140,14 @@ def create_window():
                         self.table.item(row, 0).setCheckState(
                             ui.Qt.Checked if self.table.item(row, 0).text() in keep else ui.Qt.Unchecked)
                     self.recode.setPlainText(treatment.get("recode", ""))
+                    self.value_labels = dict(treatment.get("value_labels") or {})
+                    self.missing_values = {k: list(v) for k, v in (treatment.get("missing_values") or {}).items()}
+                    self.global_missing = (list(treatment["global_missing"]) if "global_missing" in treatment
+                                           else self.global_missing)
+                    for row in range(self.table.rowCount()):
+                        self.update_labels_button(self.table.item(row, 0).text())
+                        self.update_missing_button(self.table.item(row, 0).text())
+                    self.update_missing_button(None)
                     self.collapse.setValue(treatment.get("collapse", 0))
                 self.applied_request = state.get("applied_request")
                 self.job = int(state.get("job", 0))
@@ -1301,6 +1319,31 @@ def create_window():
                     value = ui.QTableWidgetItem(str(column.get(key, "")))
                     value.setFlags(value.flags() & ~ui.Qt.ItemIsEditable)
                     self.table.setItem(row, index, value)
+                editar = ui.QPushButton()
+                editar.setObjectName("labels_" + column["column"])
+                editar.clicked.connect(lambda _=False, name=column["column"], col=column: self.edit_labels(name, col))
+                self.table.setCellWidget(row, 5, editar)
+                rotulo = ((profile.get("codebook") or {}).get("variable_labels") or {}).get(column["column"])
+                rotulo = ui.QTableWidgetItem(rotulo if isinstance(rotulo, str) else "")
+                rotulo.setFlags(rotulo.flags() & ~ui.Qt.ItemIsEditable)
+                self.table.setItem(row, 6, rotulo)
+                perdidos = ui.QPushButton()
+                perdidos.setObjectName("missing_" + column["column"])
+                perdidos.clicked.connect(lambda _=False, name=column["column"]: self.edit_missing(name))
+                self.table.setCellWidget(row, 7, perdidos)
+                combo.currentTextChanged.connect(lambda _, name=column["column"]: self.update_labels_button(name))
+            self.value_labels = dict(profile.get("value_labels") or {})
+            self.missing_values = {k: list(v) for k, v in (profile.get("missing_values") or {}).items()}
+            self.global_missing = list(profile["global_missing"]) if profile.get("global_missing") else None
+            for column in profile["columns"]:
+                self.update_labels_button(column["column"])
+                self.update_missing_button(column["column"])
+            self.update_missing_button(None)
+            aplicados = profile.get("missing_applied") or {}
+            if aplicados:
+                self.log.appendPlainText("Valores perdidos convertidos en ausentes: "
+                                         + ", ".join(f"{c}: {n}" for c, n in aplicados.items()))
+            self.refresh_preview()
             # Solo .get(): una línea de registro no puede abortar la importación.
             recuperados = (profile.get("metadata_applied") or {}).get("applied") or []
             if recuperados:
@@ -1318,6 +1361,137 @@ def create_window():
                 self.log.appendPlainText(profile["metadata_error"])
             self.statusBar().showMessage(f"{profile['n_rows']} filas · {profile['n_cols']} variables · {self.folder}")
 
+        def table_row(self, name):
+            return next(row for row in range(self.table.rowCount()) if self.table.item(row, 0).text() == name)
+
+        def update_labels_button(self, name):
+            """Solo las ordinales y nominales llevan etiquetas de valores."""
+            row = self.table_row(name)
+            button = self.table.cellWidget(row, 5)
+            button.setEnabled(self.table.cellWidget(row, 1).currentText() in ("ordinal", "nominal", "binary"))
+            total = len(self.value_labels.get(name) or {})
+            button.setText(f"Editar… ({total})" if total else "Editar…")
+
+        def edit_labels(self, name, column):
+            """Tabla código → etiqueta, con los códigos observados ya propuestos."""
+            codigos = self.observed_codes(name)
+            actuales = dict(self.value_labels.get(name) or {})
+            codigos += [c for c in actuales if c not in codigos]
+            dialog = ui.QDialog(self)
+            dialog.setWindowTitle("Etiquetas de valores: " + name)
+            dialog.resize(480, 380)
+            layout = ui.QVBoxLayout(dialog)
+            layout.addWidget(ui.QLabel("Escribe qué significa cada código. Deja vacía la etiqueta para quitarla."))
+            tabla = ui.QTableWidget(len(codigos), 2)
+            tabla.setObjectName("value_labels")
+            tabla.setHorizontalHeaderLabels(["Código", "Etiqueta"])
+            tabla.horizontalHeader().setStretchLastSection(True)
+            tabla.verticalHeader().setVisible(False)
+            for fila, codigo in enumerate(codigos):
+                tabla.setItem(fila, 0, ui.QTableWidgetItem(codigo))
+                tabla.setItem(fila, 1, ui.QTableWidgetItem(actuales.get(codigo, "")))
+            layout.addWidget(tabla, 1)
+            anadir = ui.QPushButton("Añadir código")
+            anadir.clicked.connect(lambda: tabla.setRowCount(tabla.rowCount() + 1))
+            layout.addWidget(anadir, 0, ui.Qt.AlignLeft)
+            buttons = ui.QDialogButtonBox(ui.QDialogButtonBox.Ok | ui.QDialogButtonBox.Cancel)
+            buttons.accepted.connect(dialog.accept)
+            buttons.rejected.connect(dialog.reject)
+            layout.addWidget(buttons)
+            if dialog.exec() != ui.QDialog.Accepted:
+                return
+            texto = lambda fila, col: (tabla.item(fila, col).text().strip() if tabla.item(fila, col) else "")
+            etiquetas = {texto(f, 0): texto(f, 1) for f in range(tabla.rowCount()) if texto(f, 0) and texto(f, 1)}
+            # Un vacío explícito borra también las etiquetas guardadas en los metadatos.
+            self.value_labels[name] = etiquetas
+            self.update_labels_button(name)
+            self.statusBar().showMessage("Etiquetas modificadas: pulsa Aplicar tratamiento y selección para usarlas.")
+
+        def observed_codes(self, name, limit=200):
+            """Códigos distintos de la copia de trabajo: el perfil no los guarda para todos los tipos."""
+            try:
+                texto = self.workspace.read_text(self.profile.get("data_for_r") or self.profile["file"])
+            except (OSError, KeyError):
+                return []
+            vistos = {(v or "").strip() for fila in csv.DictReader(io.StringIO(texto)) for v in [fila.get(name)]}
+            vistos = {v for v in vistos if v.lower() not in engine.MISSING_VALUES}
+            orden = lambda v: (engine.as_float(v) is None, engine.as_float(v) or 0, v)
+            # shortcut: 200 códigos como máximo; una variable con más no es categórica en la práctica.
+            return sorted(vistos, key=orden)[:limit]
+
+        def update_missing_button(self, name):
+            """Resumen de los valores perdidos en su botón; `None` es el botón de los globales."""
+            if name is None:
+                valores = self.global_missing or []
+                self.global_missing_button.setText("Valores perdidos globales…"
+                                                   + (f" ({', '.join(valores)})" if valores else ""))
+                return
+            valores = self.missing_values.get(name) or []
+            self.table.cellWidget(self.table_row(name), 7).setText(", ".join(valores) if valores else "Definir…")
+
+        def ask_missing(self, titulo, actuales):
+            """Cinco casillas de código; devuelve la lista o None si se cancela."""
+            dialog = ui.QDialog(self)
+            dialog.setWindowTitle(titulo)
+            layout = ui.QFormLayout(dialog)
+            layout.addRow(ui.QLabel(f"Hasta {engine.MAX_MISSING} códigos que cuentan como ausentes, "
+                                    "por ejemplo 99 o -9. Deja en blanco los que no uses."))
+            casillas = []
+            for i in range(engine.MAX_MISSING):
+                casilla = ui.QLineEdit(actuales[i] if i < len(actuales) else "")
+                casilla.setObjectName(f"missing_{i}")
+                casillas.append(casilla)
+                layout.addRow(f"Valor {i + 1}", casilla)
+            buttons = ui.QDialogButtonBox(ui.QDialogButtonBox.Ok | ui.QDialogButtonBox.Cancel)
+            buttons.accepted.connect(dialog.accept)
+            buttons.rejected.connect(dialog.reject)
+            layout.addRow(buttons)
+            if dialog.exec() != ui.QDialog.Accepted:
+                return None
+            return engine.clean_missing([c.text() for c in casillas])
+
+        def edit_missing(self, name):
+            valores = self.ask_missing("Valores perdidos: " + name, self.missing_values.get(name) or [])
+            if valores is None:
+                return
+            # Una lista vacía explícita borra también los guardados en los metadatos.
+            self.missing_values[name] = valores
+            self.update_missing_button(name)
+            self.statusBar().showMessage("Valores perdidos modificados: pulsa Aplicar tratamiento y selección para usarlos.")
+
+        def edit_global_missing(self):
+            if not self.profile:
+                ui.QMessageBox.information(self, "Valores perdidos", "Importa un archivo antes de definirlos.")
+                return
+            valores = self.ask_missing("Valores perdidos globales", self.global_missing or [])
+            if valores is None:
+                return
+            self.global_missing = valores
+            self.update_missing_button(None)
+            self.statusBar().showMessage("Valores perdidos modificados: pulsa Aplicar tratamiento y selección para usarlos.")
+
+        def refresh_preview(self, limit=100):
+            """Primeras filas de la copia de trabajo que lee R (ya con su tratamiento)."""
+            self.preview.setRowCount(0)
+            self.preview.setColumnCount(0)
+            if not self.profile:
+                return
+            try:
+                texto = self.workspace.read_text(self.profile.get("data_for_r") or self.profile["file"])
+            except (OSError, KeyError) as exc:
+                self.log.appendPlainText(f"No se pudo leer la vista previa: {exc}")
+                return
+            filas = list(itertools.islice(csv.reader(io.StringIO(texto)), limit + 1))
+            if not filas:
+                return
+            self.preview.setColumnCount(len(filas[0]))
+            self.preview.setHorizontalHeaderLabels(filas[0])
+            self.preview.setRowCount(len(filas) - 1)
+            for fila, valores in enumerate(filas[1:]):
+                for col, valor in enumerate(valores):
+                    self.preview.setItem(fila, col, ui.QTableWidgetItem(valor))
+            self.views.setTabText(1, f"Vista previa de datos ({len(filas) - 1} de {self.profile['n_rows']} filas)")
+
         def data_request(self):
             if not self.profile or Path(self.data.text()).resolve() != Path(self.profile["source_file"]):
                 raise ValueError("Importa el archivo con el botón Importar antes de continuar.")
@@ -1329,8 +1503,16 @@ def create_window():
                     keep.append(name)
             if not keep:
                 raise ValueError("Selecciona al menos una variable.")
-            return {"data": self.data.text(), "keep": keep, "classes": classes,
-                    "recode": self.recode.toPlainText(), "collapse": self.collapse.value()}
+            request = {"data": self.data.text(), "keep": keep, "classes": classes,
+                       "recode": self.recode.toPlainText(), "collapse": self.collapse.value()}
+            # Sin etiquetas la petición queda igual que antes: las sesiones antiguas siguen valiendo.
+            if self.value_labels:
+                request["value_labels"] = {k: dict(v) for k, v in sorted(self.value_labels.items())}
+            if self.missing_values:
+                request["missing_values"] = {k: list(v) for k, v in sorted(self.missing_values.items())}
+            if self.global_missing is not None:
+                request["global_missing"] = list(self.global_missing)
+            return request
 
         def apply_data(self):
             try:
@@ -1350,6 +1532,7 @@ def create_window():
                 if column:
                     for index, key in enumerate(("n_missing", "mean", "sd"), 2):
                         self.table.item(row, index).setText(str(column.get(key, "")))
+            self.refresh_preview()
             self.statusBar().showMessage(f"Tratamiento aplicado: {profile['n_cols']} variables seleccionadas.")
 
         def send_chat(self, ask=None, plantilla=None):

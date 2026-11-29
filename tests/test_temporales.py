@@ -122,19 +122,28 @@ def test_temporales_congelados_estan_junto_al_ejecutable(tmp_path, monkeypatch):
     assert sessions.temporary_root() == tmp_path / "temporales"
 
 
-def test_guardar_en_otra_unidad_conserva_archivos_existentes(workspace, tmp_path, monkeypatch):
+def test_guardar_en_otra_unidad_sustituye_sin_dejar_archivos_a_medias(workspace, tmp_path, monkeypatch):
+    """Configuración en C: y programa en D: era el caso del runner de CI: la segunda
+    escritura de backends.json fallaba porque el destino ya existía."""
     import errno
 
-    def cross_device(*args):
-        raise OSError(errno.EXDEV, "otra unidad")
+    real = sessions.os.replace
+
+    def cross_device(src, dst):
+        # Solo cruza de unidad lo que cambia de carpeta, como entre C: y D:.
+        if Path(src).parent != Path(dst).parent:
+            raise OSError(errno.EXDEV, "otra unidad")
+        real(src, dst)
 
     monkeypatch.setattr(sessions.os, "replace", cross_device)
     saved = tmp_path / "saved.analizar"
     saved.write_bytes(b"sesion anterior")
-    with pytest.raises(FileExistsError):
+    sessions.save_session(saved, workspace.folder, {})
+    assert sessions.load_session(saved, tmp_path / "loaded") == {}
+    # Si la copia falla a mitad, el archivo anterior se conserva y no quedan temporales.
+    saved.write_bytes(b"sesion anterior")
+    monkeypatch.setattr(sessions.shutil, "copyfile", lambda *a: (_ for _ in ()).throw(OSError("disco lleno")))
+    with pytest.raises(OSError, match="disco lleno"):
         sessions.save_session(saved, workspace.folder, {})
     assert saved.read_bytes() == b"sesion anterior"
-    other = tmp_path / "new.analizar"
-    sessions.save_session(other, workspace.folder, {})
-    assert sessions.load_session(other, tmp_path / "loaded") == {}
-    assert not list(workspace.folder.glob("*.tmp"))
+    assert not list(tmp_path.glob(".AnalizaR_*.tmp")) and not list(workspace.folder.glob("*.tmp"))

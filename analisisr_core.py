@@ -208,7 +208,9 @@ d[] <- lapply(d, function(x)
 # Codebook ANTES de escribir: write.csv descarta los atributos.
 var_lab <- lapply(d, function(x) { l <- attr(x, "label"); if (is.null(l)) NULL else as.character(l) })
 val_lab <- lapply(d, function(x) {
-  v <- attr(x, "labels"); if (is.null(v) || is.null(names(v))) NULL else as.list(v)
+  # {código: etiqueta}: el código como texto coincide con lo que escribe write.csv.
+  v <- attr(x, "labels"); if (is.null(v) || is.null(names(v))) NULL else
+    setNames(as.list(names(v)), as.character(unname(v)))
 })
 na_vals <- lapply(d, function(x) {
   v <- attr(x, "na_values"); if (is.null(v)) NULL else as.numeric(v)
@@ -740,7 +742,68 @@ def exposure_allows(exposure: str, campo: str) -> bool:
     }
     return campo in permitidos.get(exposure, permitidos["schema"])
 
-def save_metadata(data_path: Path, classes: dict[str, str]) -> Path:
+def clean_value_labels(labels) -> dict[str, dict[str, str]]:
+    """{variable: {código: etiqueta}} solo con textos y sin etiquetas vacías."""
+    if not isinstance(labels, dict):
+        return {}
+    limpio = {}
+    for col, mapa in labels.items():
+        if isinstance(mapa, dict):
+            mapa = {str(k).strip(): str(v).strip() for k, v in mapa.items() if str(k).strip() and str(v).strip()}
+            if mapa:
+                limpio[str(col)] = mapa
+    return limpio
+
+
+MAX_MISSING = 5
+
+
+def clean_missing(values, donde: str = "") -> list[str]:
+    """Hasta cinco códigos de valor perdido, sin vacíos ni repetidos."""
+    vistos = []
+    for v in values if isinstance(values, list) else []:
+        v = str(v).strip()
+        if v and v not in vistos:
+            vistos.append(v)
+    if len(vistos) > MAX_MISSING:
+        raise ValueError(f"Se admiten como máximo {MAX_MISSING} valores perdidos{donde}.")
+    return vistos
+
+
+def clean_missing_map(mapping) -> dict[str, list[str]]:
+    """{variable: [códigos]} solo con las variables que tienen alguno."""
+    if not isinstance(mapping, dict):
+        return {}
+    limpio = {str(c): clean_missing(v, f" en {c}") for c, v in mapping.items()}
+    return {c: v for c, v in limpio.items() if v}
+
+
+def apply_missing(header: list[str], body: list[list[str]], por_variable: dict[str, list[str]],
+                  globales: list[str]) -> tuple[list[list[str]], dict[str, int]]:
+    """Convierte en ausente cada celda que coincide con un valor perdido de su variable o global.
+
+    La comparación es la de la recodificación: numérica si el código lo es (99 = 99.0).
+    """
+    nuevo = [list(f) for f in body]
+    cambios = {}
+    for j, nombre in enumerate(header):
+        claves = {_clave_valor(c) for c in (por_variable.get(nombre) or []) + list(globales or [])} - {None}
+        if not claves:
+            continue
+        n = 0
+        for fila in nuevo:
+            if _clave_valor(fila[j]) in claves:
+                fila[j] = ""
+                n += 1
+        if n:
+            cambios[nombre] = n
+    return nuevo, cambios
+
+
+def save_metadata(data_path: Path, classes: dict[str, str],
+                  value_labels: dict[str, dict[str, str]] | None = None,
+                  missing_values: dict[str, list[str]] | None = None,
+                  global_missing: list[str] | None = None) -> Path:
     """Guarda junto a los datos los niveles de medida declarados por el usuario.
 
     El sidecar viaja con el archivo y `phase1_profile` lo aplica al reimportarlo, así
@@ -755,6 +818,12 @@ def save_metadata(data_path: Path, classes: dict[str, str]) -> Path:
                      classes={col: nivel for col, nivel in niveles.items() if nivel},
                      saved=_dt.datetime.now().isoformat(timespec="seconds"),
                      data_file=Path(data_path).name)
+    if value_labels is not None:
+        contenido["value_labels"] = clean_value_labels(value_labels)
+    if missing_values is not None:
+        contenido["missing_values"] = clean_missing_map(missing_values)
+    if global_missing is not None:
+        contenido["global_missing"] = clean_missing(global_missing, " globales")
     destino.write_text(json.dumps(contenido, ensure_ascii=False, indent=2), encoding="utf-8")
     return destino
 

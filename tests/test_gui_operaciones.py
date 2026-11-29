@@ -593,12 +593,13 @@ def test_descriptivos_locales_en_el_chat_y_word(window, monkeypatch, tmp_path, g
         encoding="utf-8")
     window.proc.done.emit(0)
     assert "Descriptivos en R sin IA" in window.chat.toPlainText()
-    assert "| Total | peso | 3 | 1 | 14 |" in window.history[-1]["content"]
+    assert "variables de escala · Total**" in window.history[-1]["content"]
+    assert "| Media | 14,00 |" in window.history[-1]["content"]
     if grouped:
-        assert "| Nivel A | peso | 2 | 0 | 12 |" in window.history[-1]["content"]
-        assert "| Grupo ausente | peso | 0 | 1 |" in window.history[-1]["content"]
-        assert "| Total | categoría | 01 | 2 | 50 |" in window.history[-1]["content"]
-        assert "| Total | categoría | 1 | 2 | 50 |" in window.history[-1]["content"]
+        assert "variables de escala · grupo = A**" in window.history[-1]["content"]
+        assert "variables de escala · grupo ausente**" in window.history[-1]["content"]
+        assert "| 01 | 2 | 50,0 | 50,0 |" in window.history[-1]["content"]
+        assert "| 1 | 2 | 50,0 | 50,0 |" in window.history[-1]["content"]
     assert "Código R" in window.history[-1]["content"]
     assert source.read_text(encoding="utf-8") == original
 
@@ -853,3 +854,59 @@ def test_referencia_y_orden_se_eligen_entre_las_categorias_de_la_respuesta(windo
     window.use_template()
     assert not avisos, avisos
     assert expected in enviado(window)
+
+
+def test_vista_previa_y_etiquetas_de_valores_en_la_pestana_datos(window, monkeypatch):
+    import analisisr_ui as ui
+
+    source = window.folder / "source.csv"
+    source.write_text("nivel,peso\n1,10.5\n2,12.1\n2,15.3\n", encoding="utf-8")
+    window.loaded(app.prepare_data({"data": str(source), "classes": {"nivel": "ordinal"}}, window.folder))
+    window.applied_request = window.data_request()
+    assert window.views.tabText(0) == "Vista de variables"
+    assert window.preview.rowCount() == 3 and window.preview.item(1, 0).text() == "2"
+    assert "3 de 3 filas" in window.views.tabText(1)
+    fila_peso = window.table_row("peso")
+    assert not window.table.cellWidget(fila_peso, 5).isEnabled(), "una variable de escala no lleva etiquetas"
+
+    def escribir(dialog):
+        tabla = dialog.findChild(ui.QTableWidget, "value_labels")
+        assert [tabla.item(f, 0).text() for f in range(tabla.rowCount())] == ["1", "2"]
+        tabla.item(0, 1).setText("Bajo")
+        dialog.accept()
+        return dialog.result()
+
+    monkeypatch.setattr(ui.QDialog, "exec", escribir)
+    window.table.cellWidget(window.table_row("nivel"), 5).click()
+    assert window.table.cellWidget(window.table_row("nivel"), 5).text() == "Editar… (1)"
+    assert window.data_request()["value_labels"] == {"nivel": {"1": "Bajo"}}
+    assert window.data_request() != window.applied_request, "las etiquetas nuevas exigen aplicar"
+
+
+def test_valores_perdidos_por_variable_y_globales_en_la_vista_de_variables(window, monkeypatch):
+    import analisisr_ui as ui
+
+    source = window.folder / "source.csv"
+    source.write_text("nivel,peso\n1,10.5\n9,12.1\n2,99\n", encoding="utf-8")
+    window.loaded(app.prepare_data({"data": str(source)}, window.folder))
+    window.applied_request = window.data_request()
+    assert "missing_values" not in window.applied_request and "global_missing" not in window.applied_request
+
+    def rellenar(valores):
+        def exec_(dialog):
+            for i, v in enumerate(valores):
+                dialog.findChild(ui.QLineEdit, f"missing_{i}").setText(v)
+            dialog.accept()
+            return dialog.result()
+        return exec_
+
+    monkeypatch.setattr(ui.QDialog, "exec", rellenar(["9", "", "9"]))
+    window.table.cellWidget(window.table_row("nivel"), 7).click()
+    assert window.table.cellWidget(window.table_row("nivel"), 7).text() == "9"
+    monkeypatch.setattr(ui.QDialog, "exec", rellenar(["99", "-9"]))
+    window.global_missing_button.click()
+    assert window.global_missing_button.text() == "Valores perdidos globales… (99, -9)"
+    peticion = window.data_request()
+    assert peticion["missing_values"] == {"nivel": ["9"]} and peticion["global_missing"] == ["99", "-9"]
+    perfil = app.prepare_data(peticion, window.folder)
+    assert perfil["missing_applied"] == {"nivel": 1, "peso": 1}

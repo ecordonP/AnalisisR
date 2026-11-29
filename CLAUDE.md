@@ -129,7 +129,8 @@ Tests assert the source bytes are unchanged.
 `SessionWorkspace` holds session files in memory between operations and deletes the folder
 each time (`suspend`/`restore`), guarded by symlink and root checks and a 1 GiB / 10000 file
 cap. Use `temporary_file()` + `replace_file()` for atomic writes — `replace_file` handles
-the cross-drive `EXDEV` case without clobbering an existing file.
+the cross-drive `EXDEV` case (program on D:, config on C:) by copying next to the destination and
+replacing there, so an existing file is only swapped once the copy is complete.
 
 **Providers.** `engine.PROVIDERS` holds one entry per backend (`local` llama-server,
 `openai`, `deepseek`, `anthropic`, `gemini`, `none`) with host, default model, key env var

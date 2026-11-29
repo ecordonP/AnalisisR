@@ -55,17 +55,16 @@ def replace_file(temporary: Path, destination: Path) -> None:
         import errno
         if exc.errno != errno.EXDEV:
             raise
-        # Otra unidad: creación exclusiva conserva cualquier archivo anterior.
-        created = False
+        # Otra unidad: se copia junto al destino y se sustituye allí, que sí es atómico.
+        # Si la copia falla, el archivo anterior queda intacto.
+        fd, name = tempfile.mkstemp(dir=destination.parent, prefix=".AnalizaR_", suffix=".tmp")
+        os.close(fd)
+        copia = Path(name)
         try:
-            with destination.open("xb") as dst:
-                created = True
-                with temporary.open("rb") as src:
-                    shutil.copyfileobj(src, dst)
-        except BaseException:
-            if created:
-                destination.unlink(missing_ok=True)
-            raise
+            shutil.copyfile(temporary, copia)
+            os.replace(copia, destination)
+        finally:
+            copia.unlink(missing_ok=True)
 
 
 class SessionWorkspace:
