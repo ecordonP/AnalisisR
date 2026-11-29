@@ -350,6 +350,9 @@ def test_plantillas_se_envian_con_nombres_reales_y_sin_mostrar_el_prompt(window,
         prompt = enviado(window)
         assert prompt and "[" not in prompt and "]" not in prompt, name
         assert "edad" in prompt and '"' not in prompt
+        peticion = json.loads((window.folder / f"operacion_{window.job:03d}" / "request.json").read_text(encoding="utf-8"))
+        # Las plantillas con función local llevan su llamada para ejecutarla antes que el modelo.
+        assert bool(peticion["r_inicial"]) == (name in app.LLAMADAS), name
         if name in ("Fiabilidad", "Consistencia interna"):
             assert "coefficientalpha::alpha" in prompt and "coefficientalpha::omega" in prompt
             assert "psych::alpha" not in prompt and "psych::omega" not in prompt
@@ -873,6 +876,9 @@ def test_vista_previa_y_etiquetas_de_valores_en_la_pestana_datos(window, monkeyp
         tabla = dialog.findChild(ui.QTableWidget, "value_labels")
         assert [tabla.item(f, 0).text() for f in range(tabla.rowCount())] == ["1", "2"]
         tabla.item(0, 1).setText("Bajo")
+        tabla.item(1, 1).setText("Alto")
+        tabla.cellWidget(1, 2).click()  # la papelera borra la etiqueta del código 2
+        assert tabla.rowCount() == 1 and tabla.item(0, 0).text() == "1"
         dialog.accept()
         return dialog.result()
 

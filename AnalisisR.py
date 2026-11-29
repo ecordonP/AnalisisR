@@ -40,6 +40,28 @@ FUNCIONES_POR_TEMA = tuple((re.compile(p), tuple(f)) for p, f in PROMPTS["funcio
 # Bibliografía para consultas escritas a mano: se toma prestada de la plantilla del tema.
 TEMAS_BIBLIO = tuple((re.compile(p), tema) for p, tema in PROMPTS["temas_biblio"])
 TEMAS_MAX = PROMPTS["temas_max"]
+# Llamada a la función local de cada plantilla que la tiene: se ejecuta antes de consultar al
+# modelo, que solo interpreta. Ahorra una consulta entera y el riesgo de escribirla mal.
+LLAMADAS = PROMPTS.get("llamadas", {})
+CAMPOS_VECTOR = {"variables", "predictores", "ítems", "covariables", "medidas", "evaluaciones", "orden",
+                 "pruebas_multivariantes", "pruebas_univariantes"}
+
+
+def llamada_inicial(plantilla: str, selections: dict) -> str | None:
+    """Código R de la plantilla con sus campos: vector c(...) en los múltiples, texto o NULL en el resto."""
+    patron = LLAMADAS.get(plantilla)
+    if not patron:
+        return None
+
+    def valor(m):
+        elegidos = list(selections.get(m[1]) or [])
+        if m[1] == "orden" and elegidos:
+            elegidos = [c.strip() for c in elegidos[0].split(",") if c.strip()]
+        if m[1] in CAMPOS_VECTOR:
+            return "c(" + ", ".join(json.dumps(v) for v in elegidos) + ")"
+        return json.dumps(elegidos[0]) if elegidos else "NULL"
+
+    return re.sub(r"\{([^}]+)\}", valor, patron)
 
 
 def guias_necesarias(ask: str) -> list[str]:
@@ -146,6 +168,8 @@ def prepare_data(request: dict, folder: Path) -> dict:
         labels = engine.clean_value_labels({**labels, **{c: v for c, v in (request["value_labels"] or {}).items()}})
         labels = {c: v for c, v in labels.items() if (request["value_labels"] or {}).get(c, v)}
     profile["value_labels"] = {c: v for c, v in labels.items() if c in selected}
+    if meta.get("encoding_forced"):
+        profile["encoding_forced"] = meta["encoding_forced"]
     profile.update(missing_values={c: v for c, v in missing.items() if c in selected},
                    global_missing=global_missing, missing_applied=missing_applied)
     # Tipos, etiquetas y valores perdidos declarados se conservan junto a los datos.
@@ -404,7 +428,12 @@ def converse(request: dict, folder: Path, backend=None) -> dict:
                    + (f" (consulta {attempt})" if attempt > 1 else "")
                    + f"; {sum(len(c) for c in context)} caracteres de contexto")
         inicio = _time.perf_counter()
-        response = engine.strip_think(backend.chat(system, "\n\n".join(context)))
+        if attempt == 1 and request.get("r_inicial") and enabled and profile and rs:
+            # El cálculo de la plantilla no necesita al modelo: se ejecuta ya y el modelo interpreta.
+            engine.log("PASO: Calculando directamente en R las tablas de la plantilla")
+            response = "```r\n" + request["r_inicial"] + "\n```"
+        else:
+            response = engine.strip_think(backend.chat(system, "\n\n".join(context)))
         if attempt == 1 and getattr(backend, "rb", 0) == MANUAL_REASONING_BUDGET:
             backend.rb = 0
         engine.log(f"PASO: Respuesta recibida en {_time.perf_counter() - inicio:.1f} s "
@@ -1159,7 +1188,7 @@ def create_window():
                               lambda m: (", ".join(selections[m[1]]) or "no especificada")
                               if m[1] in selections else m[0], text)
                 # El prompt no pasa por el cuadro de consulta: se envía directamente.
-                self.send_chat(text.strip(), name)
+                self.send_chat(text.strip(), name, llamada_inicial(name, selections))
 
         def save_session(self):
             if self.proc:
@@ -1446,6 +1475,9 @@ def create_window():
                     self.log.appendPlainText(
                         f"Variable binaria {cambio.get('column')} recodificada a 0/1: "
                         f"{cambio.get('reference')}=0 (referencia), {cambio.get('event')}=1")
+            if profile.get("encoding_forced"):
+                self.log.appendPlainText("El archivo declaraba un juego de caracteres no admitido; se ha leído como "
+                                         + profile["encoding_forced"] + ". Revisa que las tildes se vean bien.")
             if profile.get("metadata_file"):
                 self.log.appendPlainText("Tipos guardados en " + profile["metadata_file"])
             if profile.get("metadata_error"):
@@ -1472,18 +1504,33 @@ def create_window():
             dialog.setWindowTitle("Etiquetas de valores: " + name)
             dialog.resize(480, 380)
             layout = ui.QVBoxLayout(dialog)
-            layout.addWidget(ui.QLabel("Escribe qué significa cada código. Deja vacía la etiqueta para quitarla."))
-            tabla = ui.QTableWidget(len(codigos), 2)
+            layout.addWidget(ui.QLabel("Escribe qué significa cada código. Usa la papelera para borrar una etiqueta."))
+            tabla = ui.QTableWidget(0, 3)
             tabla.setObjectName("value_labels")
-            tabla.setHorizontalHeaderLabels(["Código", "Etiqueta"])
-            tabla.horizontalHeader().setStretchLastSection(True)
+            tabla.setHorizontalHeaderLabels(["Código", "Etiqueta", ""])
+            tabla.horizontalHeader().setSectionResizeMode(1, ui.QHeaderView.Stretch)
+            tabla.horizontalHeader().setSectionResizeMode(2, ui.QHeaderView.ResizeToContents)
             tabla.verticalHeader().setVisible(False)
-            for fila, codigo in enumerate(codigos):
+            papelera = dialog.style().standardIcon(ui.QStyle.SP_TrashIcon)
+
+            def poner_fila(codigo="", etiqueta=""):
+                fila = tabla.rowCount()
+                tabla.insertRow(fila)
                 tabla.setItem(fila, 0, ui.QTableWidgetItem(codigo))
-                tabla.setItem(fila, 1, ui.QTableWidgetItem(actuales.get(codigo, "")))
+                tabla.setItem(fila, 1, ui.QTableWidgetItem(etiqueta))
+                borrar = ui.QToolButton()
+                borrar.setIcon(papelera)
+                borrar.setToolTip("Borrar esta etiqueta")
+                borrar.setAccessibleName("Borrar esta etiqueta")
+                # La fila se busca al pulsar: las de encima pueden haberse borrado ya.
+                borrar.clicked.connect(lambda: tabla.removeRow(tabla.indexAt(borrar.pos()).row()))
+                tabla.setCellWidget(fila, 2, borrar)
+
+            for codigo in codigos:
+                poner_fila(codigo, actuales.get(codigo, ""))
             layout.addWidget(tabla, 1)
             anadir = ui.QPushButton("Añadir código")
-            anadir.clicked.connect(lambda: tabla.setRowCount(tabla.rowCount() + 1))
+            anadir.clicked.connect(lambda: poner_fila())
             layout.addWidget(anadir, 0, ui.Qt.AlignLeft)
             buttons = ui.QDialogButtonBox(ui.QDialogButtonBox.Ok | ui.QDialogButtonBox.Cancel)
             buttons.accepted.connect(dialog.accept)
@@ -1656,7 +1703,7 @@ def create_window():
             self.refresh_preview()
             self.statusBar().showMessage(f"Tratamiento aplicado: {profile['n_cols']} variables seleccionadas.")
 
-        def send_chat(self, ask=None, plantilla=None):
+        def send_chat(self, ask=None, plantilla=None, r_inicial=None):
             # clicked(bool) conecta aquí: solo una cadena cuenta como consulta.
             ask = ask.strip() if isinstance(ask, str) else self.question.toPlainText().strip()
             if self.proc or not ask:
@@ -1678,7 +1725,7 @@ def create_window():
                                         for turn in self.history if not turn.get("local")],
                                run_r=self.run_r.isChecked(), share_output=self.share.isChecked(),
                                show_code=self.show_code.isChecked(), packages=self.r_diagnosis,
-                               plantilla=plantilla or "")
+                               plantilla=plantilla or "", r_inicial=r_inicial or "")
                 if not plantilla and self.manual_reasoning.isChecked() and request["backend"] == "local":
                     request["reasoning_budget"] = MANUAL_REASONING_BUDGET
                 etiqueta = "Análisis solicitado: " + plantilla if plantilla else request["ask"]

@@ -204,3 +204,118 @@ def test_la_ia_obtiene_las_correlaciones_por_pares_en_un_solo_bloque(tmp_path):
     assert "| nivel | sexo | Kendall (tau-b) |" in salida
     assert "| x | pais | no calculada |" in salida and "| sexo | pais | V de Cramér |" in salida
     assert "10 pares posibles" in salida and len(result["scripts"]) == 1
+
+
+@pytest.mark.parametrize("plantilla,llamada,titulos", [
+    ("Regresión multinomial", "regresion_multinomial('y', c('x', 'g'), 'P')",
+     ["**Coeficientes frente a la categoría de referencia (Wald, IC de exp(B) por Wald)**",
+      "**Razón de verosimilitudes (modelos anidados con los mismos casos)**", "| Q frente a P | x |",
+      "**Matriz de confusión (validación cruzada)**"]),
+    ("Regresión ordinal", "regresion_ordinal('y', c('x', 'g'), c('P', 'Q', 'R'))",
+     ["**Umbrales (no son efectos de predictores)**", "| P\|Q |",
+      "**Odds proporcionales: efecto nominal por predictor (razón de verosimilitudes, como nominal_test)**",
+      "Ranked probability score"]),
+])
+def test_las_regresiones_categoricas_se_calculan_en_un_solo_bloque(tmp_path, plantilla, llamada, titulos):
+    """Antes el modelo leía mal los objetos de nnet y ordinal y agotaba sus ejecuciones."""
+    import random
+
+    paquete = "nnet" if "multinomial" in plantilla else "ordinal"
+    if engine.run_process([engine.find_rscript(), "-e", f"quit(status = !requireNamespace('{paquete}'))"], 60)[2]:
+        pytest.skip(f"sin el paquete {paquete}")
+    random.seed(5)
+    filas = ["y,x,g"]
+    for _ in range(150):
+        x = random.gauss(0, 1)
+        filas.append(f"{'PQR'[min(2, max(0, int(x + random.gauss(1, 1))))]},{x:.3f},{random.choice('AB')}")
+    source = tmp_path / "reg.csv"
+    source.write_text("\n".join(filas) + "\n", encoding="utf-8")
+    folder = tmp_path / "op"
+    folder.mkdir()
+    profile = app.prepare_data({"data": str(source)}, folder)
+    assert dict(app.TEMPLATES)[plantilla].count("()") >= 1
+    backend = FalsoEndpoint(f"```r\n{llamada}\n```", "Interpretación.")
+    app.converse({"ask": "x", "plantilla": plantilla, "profile": profile, "run_r": True, "share_output": True,
+                  "packages": [{"package": "stats", "installed": True}]}, folder, backend)
+    salida = (folder / "salida_1.txt").read_text(encoding="utf-8")
+    for titulo in titulos:
+        assert titulo in salida, (titulo, salida[:3000])
+
+
+def test_la_plantilla_con_funcion_se_calcula_en_r_antes_de_consultar_al_modelo(tmp_path):
+    """Una consulta menos: el modelo recibe ya las tablas y solo las interpreta."""
+    source = tmp_path / "datos.csv"
+    source.write_text("edad,salud\n30.5,1\n41.2,3\n25.1,2\n52.3,3\n", encoding="utf-8")
+    folder = tmp_path / "op"
+    folder.mkdir()
+    profile = app.prepare_data({"data": str(source), "classes": {"salud": "ordinal"}}, folder)
+    llamada = app.llamada_inicial("Descriptivos", {"variables": ["edad", "salud"], "grupo": []})
+    assert llamada == 'descriptivos_spss(c("edad", "salud"), grupo = NULL)'
+
+    class Uno(FalsoEndpoint):
+        def __init__(self):
+            super().__init__("La edad media es 37 años.")
+            self.contextos = []
+
+        def chat(self, system, user):
+            self.contextos.append(user)
+            return super().chat(system, user)
+
+    backend = Uno()
+    result = app.converse({"ask": "Descriptivos", "plantilla": "Descriptivos", "r_inicial": llamada, "profile": profile,
+                           "run_r": True, "share_output": True, "packages": [{"package": "stats", "installed": True}]},
+                          folder, backend)
+    assert len(backend.contextos) == 1, "una sola consulta, ya con las tablas"
+    assert "Estadísticos descriptivos · variables de escala · Total" in backend.contextos[0]
+    assert result["answer"].startswith("La edad media es 37 años.")
+
+
+def test_normalidad_se_calcula_entera_en_r_antes_del_modelo(tmp_path):
+    """La plantilla repartía el análisis en cuatro consultas al modelo; ahora R primero y una consulta."""
+    if engine.run_process([engine.find_rscript(), "-e", "quit(status = !requireNamespace('MVN'))"], 60)[2]:
+        pytest.skip("sin el paquete MVN")
+    import random
+
+    random.seed(2)
+    source = tmp_path / "n.csv"
+    source.write_text("a,b\n" + "\n".join(f"{random.gauss(0, 1):.3f},{random.expovariate(1):.3f}" for _ in range(120)) + "\n",
+                      encoding="utf-8")
+    folder = tmp_path / "op"
+    folder.mkdir()
+    profile = app.prepare_data({"data": str(source)}, folder)
+    llamada = app.llamada_inicial("Normalidad", {"variables": ["a", "b"], "pruebas_multivariantes": ["Mardia (mardia)"],
+                                                 "pruebas_univariantes": ["Shapiro-Wilk (SW)"]})
+    backend = FalsoEndpoint("Interpretación.")
+    app.converse({"ask": "x", "plantilla": "Normalidad", "r_inicial": llamada, "profile": profile, "run_r": True,
+                  "share_output": True, "packages": [{"package": "stats", "installed": True}]}, folder, backend)
+    salida = (folder / "salida_1.txt").read_text(encoding="utf-8")
+    assert "| Mardia Skewness |" in salida and "| Mardia Kurtosis |" in salida
+    assert "| Shapiro-Wilk | b |" in salida and "se rechaza la normalidad" in salida
+    assert "Curtosis bruta (3 en la normal)" in salida and not backend.respuestas
+
+
+def test_un_sav_con_juego_de_caracteres_no_admitido_se_lee_forzandolo(tmp_path):
+    """haven fallaba con «File has an unsupported character set» en archivos de SPSS antiguos."""
+    import json
+    import struct
+
+    sav = tmp_path / "antiguo.sav"
+    crear = tmp_path / "crear.R"
+    crear.write_text("if (!requireNamespace('haven', quietly = TRUE)) quit(status = 3)\n"
+                     "d <- data.frame(sexo = haven::labelled(c(1, 2, 1), c(Hombre = 1, Mujer = 2)), peso = c(10.5, 11, 12))\n"
+                     f"haven::write_sav(d, {json.dumps(str(sav))})\n", encoding="utf-8")
+    _, err, code = engine.run_process([engine.find_rscript(), str(crear)], timeout=120)
+    if code == 3:
+        pytest.skip("sin el paquete haven")
+    assert code == 0, err
+    # Página de códigos desconocida en el registro de información (tipo 7, subtipo 3).
+    b = bytearray(sav.read_bytes())
+    i = bytes(b).find(struct.pack("<iiii", 7, 3, 4, 8))
+    assert i > 0
+    struct.pack_into("<i", b, i + 16 + 7 * 4, 31337)
+    sav.write_bytes(bytes(b))
+    folder = tmp_path / "op"
+    folder.mkdir()
+    profile = app.prepare_data({"data": str(sav)}, folder)
+    assert profile["n_rows"] == 3 and profile["encoding_forced"] == "CP1252"
+    assert profile["value_labels"]["sexo"] == {"0": "Hombre", "1": "Mujer"}

@@ -197,7 +197,18 @@ suppressPackageStartupMessages({
   library(jsonlite)
 })
 leer <- get(fun, envir = asNamespace(pkg))
-d <- tryCatch(as.data.frame(leer(src)), error = function(e) stop(conditionMessage(e)))
+# Un archivo puede declarar un juego de caracteres que haven no reconoce (versiones antiguas de
+# SPSS u otros programas): si el lector admite encoding, se reintenta con las habituales.
+d <- tryCatch(as.data.frame(leer(src)), error = function(e) {
+  if (!("encoding" %in% names(formals(leer))) ||
+      !grepl("character set|encoding|codificaci", conditionMessage(e), ignore.case = TRUE))
+    stop(conditionMessage(e))
+  for (enc in c("CP1252", "latin1", "UTF-8")) {
+    r <- tryCatch(as.data.frame(leer(src, encoding = enc)), error = function(e2) NULL)
+    if (!is.null(r)) { cat("CODIFICACION_FORZADA", enc, "\n"); return(r) }
+  }
+  stop(conditionMessage(e), " (tampoco se pudo leer forzando CP1252, latin1 ni UTF-8)")
+})
 if (!ncol(d)) stop("el archivo no contiene variables legibles")
 
 # Las fechas van como texto ISO: write.csv las corrompe si quedan numéricas.
@@ -271,6 +282,10 @@ def read_table(path: Path, workdir: Path | None = None) -> tuple[list[str], list
         path = csv_out
         meta["converted_from"] = meta["source_file"]
         meta["converter"] = f"{pkg}::{fun}"
+        forzada = re.search(r"CODIFICACION_FORZADA (\S+)", out_r)
+        if forzada:
+            meta["encoding_forced"] = forzada.group(1)
+            log(f"  el archivo declaraba un juego de caracteres no admitido; leído como {forzada.group(1)}")
         try:
             meta["codebook"] = json.loads(cb_out.read_text(encoding="utf-8"))
         except Exception:                                       # noqa: BLE001
@@ -2108,7 +2123,9 @@ def correlaciones_pares_r(prof: dict) -> str:
             "  if (length(faltan)) stop(\"No existen en dat: \", paste(faltan, collapse = \", \"))\n"
             "  if (length(variables) < 2) stop(\"Se necesitan al menos dos variables\")\n"
             "  clases <- as.list(setNames(ifelse(is.na(.clases_perfil[variables]), \"text\", .clases_perfil[variables]), variables))\n"
-            + cuerpo + "  invisible(NULL)\n}\n")
+            + cuerpo + "  invisible(NULL)\n}\n"
+            # Las demás funciones locales de las plantillas (regresiones, etc.), tal cual.
+            + prompts_r("r_ayudantes") + "\n")
 
 
 # Objetos y paquetes que pasan de un bloque correcto al siguiente de la misma consulta.
