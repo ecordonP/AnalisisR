@@ -175,8 +175,6 @@ def test_la_conclusion_no_puede_contradecir_al_p():
     assert "no es evaluable" in prompt
     # No fiarse de los símbolos Unicode de la columna MVN.
     assert "marcas Unicode" in prompt
-    for otra in ("Análisis factorial confirmatorio", "Invarianza de medida"):
-        assert "no puede presentarse como que no se rechaza" in app.TEMPLATES[otra], otra
 
 
 def test_al_enviar_una_plantilla_no_se_muestra_el_prompt(ventana, monkeypatch):

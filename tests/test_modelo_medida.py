@@ -77,48 +77,52 @@ def test_quitar_una_latente_mantiene_el_resto(constructor):
     assert widget.summary.count() == 1
 
 
-def test_el_prompt_de_afc_pide_htmt_con_intervalos_y_api_valida():
-    prompt = app.TEMPLATES["Análisis factorial confirmatorio"]
-    for pieza in ("htmt2=FALSE", "htmt2=TRUE", "boot::boot", "conf=0.90",
-                  "compRelSEM(ajuste, simplify=TRUE)", "cor.lv", "Fornell-Larcker",
-                  "lavTestLRT", "0,85", "0,90", "0,50", "0,70"):
-        assert pieza in prompt, pieza
-    # El argumento que hizo fallar un análisis real no debe volver a sugerirse.
-    assert "type='correlation'" in prompt and "no existe" in prompt
-    assert "cor_bentler" in prompt
+def ayudante(nombre):
+    """Código R de una función local de las plantillas."""
+    codigo = app.PROMPTS["r_ayudantes"]
+    inicio = codigo.index("\n" + nombre + " <- function")
+    return codigo[inicio:codigo.index("\n}\n", inicio)]
 
 
-@pytest.mark.parametrize("name", ["Análisis factorial confirmatorio", "Invarianza de medida"])
-def test_los_prompts_de_medida_exigen_normalidad_multivariante_y_regla_de_estimador(name):
-    """Misma regla en ambas: Mardia y Henze-Zirkler con MVN, y estimador justificado."""
-    prompt = app.TEMPLATES[name]
-    for pieza in ("requireNamespace('MVN', quietly=TRUE)", "mvn_test='mardia'", "mvn_test='hz'",
-                  "multivariate_normality", "mvn_test y no", "ordered=", "MLR", "isTRUE()",
-                  "sub('>', '', sub('<', '', trimws(as.character(p.value))))",
-                  "TRUE/FALSE es necesario", "grepl('Not normal'"):
-        assert pieza in prompt, (name, pieza)
+@pytest.mark.parametrize("name, funcion", [("Análisis factorial confirmatorio", "analisis_factorial_confirmatorio"),
+                                           ("Invarianza de medida", "invarianza_medida")])
+def test_las_plantillas_de_medida_se_calculan_con_su_funcion_local(name, funcion):
+    """La receta de lavaan, MVN y semTools vive ahora en el ayudante, no en el texto."""
+    assert funcion + "()" in app.TEMPLATES[name]
+    assert app.LLAMADAS[name].startswith(funcion + "({factores}")
     assert "MVN" in app.engine.DIAGNOSTIC_PACKAGES
 
 
-def test_la_invarianza_evalua_la_normalidad_dentro_de_cada_grupo():
-    prompt = app.TEMPLATES["Invarianza de medida"]
-    assert "dentro de cada grupo por separado" in prompt
-    assert "MVN::mvn(subset(dat, grupo == nivel, select = columnas), mvn_test='mardia')" in prompt
-    # Un estimador único para toda la secuencia: un grupo no normal basta para fijar MLR.
-    assert "Si algún grupo la rechaza" in prompt and "no mezcles estimadores" in prompt
-
-
-def test_el_prompt_de_afc_exige_normalidad_multivariante_y_regla_de_estimador():
+def test_el_ayudante_de_afc_calcula_htmt_con_intervalos_y_api_valida():
+    codigo = ayudante("analisis_factorial_confirmatorio")
+    for pieza in ("htmt2 = FALSE", "htmt2 = TRUE", "boot::boot", "c(0.05, 0.95)", "nboot = 2000",
+                  "compRelSEM(fit, tau.eq = TRUE, ord.scale =", "unlist(semTools::compRelSEM(fit))",
+                  "cor.lv", "lavTestLRT", "0.85", "0.90", "lavResiduals(fit)"):
+        assert pieza in codigo, pieza
+    # type='correlation' no existe en lavResiduals: hizo fallar un análisis real.
+    assert "type =" not in codigo
     prompt = app.TEMPLATES["Análisis factorial confirmatorio"]
-    for pieza in ("mvn_test='mardia'", "mvn_test='hz'",
-                  "multivariate_normality", "univariate_normality", "descriptives",
-                  "mvn_test y no", "estimator='WLSMV'", "ordered=", "estimator='MLR'",
-                  "requireNamespace('MVN', quietly=TRUE)"):
-        assert pieza in prompt, pieza
-    # Las limitaciones deben citar los intervalos de las dos razones.
-    assert "intervalos del HTMT y " in prompt and "del HTMT2" in prompt
-    # El diagnóstico tiene que comprobar el paquete que el prompt exige.
-    assert "MVN" in app.engine.DIAGNOSTIC_PACKAGES
+    assert "Fornell-Larcker" in prompt and "intervalos del HTMT y del HTMT2" in prompt
+
+
+def test_los_ayudantes_de_medida_eligen_el_estimador_con_mvn():
+    """Mardia y Henze-Zirkler con MVN; el p puede llegar como texto <0.001."""
+    mvn = ayudante(".mvn_medida")
+    assert 'c("mardia", "hz")' in mvn and "mvn_test = t" in mvn
+    assert 'sub(">", "", sub("<", "", trimws(as.character(p))))' in mvn
+    # La conclusión sale del p: un p<0,001 no puede quedar como «no se rechaza».
+    assert 'ifelse(p < 0.05, "se rechaza la normalidad", "no se rechaza")' in mvn
+    for funcion in ("analisis_factorial_confirmatorio", "invarianza_medida"):
+        codigo = ayudante(funcion)
+        for pieza in ('"WLSMV"', '"MLR"', '"ML"', ".ordinales_medida(items, d)", ".mvn_medida("):
+            assert pieza in codigo, (funcion, pieza)
+
+
+def test_la_invarianza_evalua_la_normalidad_en_cada_grupo_con_un_estimador_unico():
+    codigo = ayudante("invarianza_medida")
+    assert "mvs <- lapply(niveles" in codigo
+    assert "MLR en toda la secuencia" in codigo
+    assert "measEq.syntax" in codigo and "Wu.Estabrook.2016" in codigo
 
 
 def test_plantilla_de_afc_se_rellena_con_las_latentes_definidas(tmp_path, monkeypatch):
@@ -180,8 +184,7 @@ def test_plantilla_de_afc_se_rellena_con_las_latentes_definidas(tmp_path, monkey
         qt.processEvents()
 
 
-@pytest.mark.parametrize("name", ["Análisis factorial confirmatorio", "Invarianza de medida",
-                                  "Mediación"])
+@pytest.mark.parametrize("name", ["Mediación"])
 def test_las_plantillas_de_lavaan_evitan_las_trampas_del_objeto_s4(name):
     """Comprobado en R: sin adjuntar el paquete, nobs() y coef() fallan sobre el ajuste."""
     prompt = app.TEMPLATES[name]
@@ -240,18 +243,7 @@ def test_la_mediacion_pide_una_sola_vez_cada_variable(tmp_path, monkeypatch):
         window.close()
 
 
-@pytest.mark.parametrize("name", ["Análisis factorial confirmatorio", "Invarianza de medida"])
-def test_los_prompts_de_medida_declaran_la_llamada_de_mvn(name):
-    """El modelo escribía tres nombres de prueba a mano y rompía el data.frame."""
-    prompt = app.TEMPLATES[name]
-    for pieza in ("una sola prueba", "no escribas a mano un vector con los nombres",
-                  "número diferente de filas", "do.call(rbind, ...)",
-                  "Test, Statistic, p.value, Method y MVN", "univariateTest"):
-        assert pieza in prompt, (name, pieza)
-
-
-@pytest.mark.parametrize("name", ["Análisis factorial confirmatorio", "Invarianza de medida",
-                                  "Mediación"])
+@pytest.mark.parametrize("name", ["Mediación"])
 def test_los_prompts_de_lavaan_cuentan_los_parametros_con_npar(name):
     prompt = app.TEMPLATES[name]
     assert "lavaan::fitMeasures(ajuste, 'npar')" in prompt
@@ -386,7 +378,7 @@ def test_los_prompts_explican_como_tabular_un_vector_con_nombres():
     for name, prompt in app.TEMPLATES.items():
         assert "data.frame(Indice = names(x), Valor = as.numeric(x), row.names = NULL)" in prompt, name
         assert "names attribute must be the same length as the vector" in prompt, name
-    for name in ("Análisis factorial confirmatorio", "Invarianza de medida", "Mediación"):
+    for name in ("Mediación",):
         prompt = app.TEMPLATES[name]
         assert "data.frame(Indice = names(fm), Valor = as.numeric(fm)" in prompt, name
         # Comprobado en lavaan 0.7.3: los robustos mantienen el punto y srmr no tiene escalado.
@@ -410,18 +402,6 @@ def test_el_registro_nombra_todos_los_paquetes_consultados(tmp_path, monkeypatch
     for paquete in ("MVN", "lavaan", "semTools"):
         assert paquete in linea, (paquete, linea)
     assert "…" not in linea
-
-
-@pytest.mark.parametrize("name", ["Análisis factorial confirmatorio", "Invarianza de medida"])
-def test_la_receta_de_fiabilidad_evita_el_na_inventado(name):
-    """El modelo llegó a declarar omega NA por una supuesta limitación de WLSMV: es falso."""
-    prompt = app.TEMPLATES[name]
-    for pieza in ("om <- unlist(semTools::compRelSEM(ajuste))",
-                  "tau.eq = TRUE, ord.scale = FALSE",
-                  "merge(merge(df_om, df_al, by = 'Factor'), df_ave, by = 'Factor')",
-                  "no es válido para vectores atómicos",
-                  "no escribas que el paquete o el estimador no permiten calcularlos"):
-        assert pieza in prompt, (name, pieza)
 
 
 @pytest.mark.parametrize("name", ["Consistencia interna", "Fiabilidad"])

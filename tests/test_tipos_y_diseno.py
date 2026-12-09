@@ -120,12 +120,9 @@ def test_ninguna_plantilla_permite_decidir_con_un_na():
         assert "isTRUE()" in prompt, name
 
 
-def test_el_prompt_de_afc_avisa_del_p_de_texto_de_mvn():
-    prompt = app.TEMPLATES["Análisis factorial confirmatorio"]
-    assert "sub('>', '', sub('<', '', trimws(as.character(p.value))))" in prompt
-    # El patrón no puede llevar corchetes: el relleno de plantillas los toma por campos.
-    assert "[" not in prompt.replace("[factores]", "")
-    assert "TRUE/FALSE es necesario" in prompt and "grepl('Not normal'" in prompt
+def test_el_prompt_de_afc_no_lleva_corchetes_fuera_de_su_campo():
+    # El relleno de plantillas toma cualquier corchete por un campo.
+    assert "[" not in app.TEMPLATES["Análisis factorial confirmatorio"].replace("[factores]", "")
 
 
 def test_ningun_prompt_usa_corchetes_fuera_de_sus_campos():
