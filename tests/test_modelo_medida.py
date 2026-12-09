@@ -180,8 +180,8 @@ def test_plantilla_de_afc_se_rellena_con_las_latentes_definidas(tmp_path, monkey
         qt.processEvents()
 
 
-@pytest.mark.parametrize("name", ["Análisis factorial confirmatorio", "Consistencia interna",
-                                  "Invarianza de medida", "Mediación"])
+@pytest.mark.parametrize("name", ["Análisis factorial confirmatorio", "Invarianza de medida",
+                                  "Mediación"])
 def test_las_plantillas_de_lavaan_evitan_las_trampas_del_objeto_s4(name):
     """Comprobado en R: sin adjuntar el paquete, nobs() y coef() fallan sobre el ajuste."""
     prompt = app.TEMPLATES[name]
@@ -250,8 +250,8 @@ def test_los_prompts_de_medida_declaran_la_llamada_de_mvn(name):
         assert pieza in prompt, (name, pieza)
 
 
-@pytest.mark.parametrize("name", ["Análisis factorial confirmatorio", "Consistencia interna",
-                                  "Invarianza de medida", "Mediación"])
+@pytest.mark.parametrize("name", ["Análisis factorial confirmatorio", "Invarianza de medida",
+                                  "Mediación"])
 def test_los_prompts_de_lavaan_cuentan_los_parametros_con_npar(name):
     prompt = app.TEMPLATES[name]
     assert "lavaan::fitMeasures(ajuste, 'npar')" in prompt
@@ -412,8 +412,7 @@ def test_el_registro_nombra_todos_los_paquetes_consultados(tmp_path, monkeypatch
     assert "…" not in linea
 
 
-@pytest.mark.parametrize("name", ["Análisis factorial confirmatorio", "Consistencia interna",
-                                  "Invarianza de medida", "Fiabilidad"])
+@pytest.mark.parametrize("name", ["Análisis factorial confirmatorio", "Invarianza de medida"])
 def test_la_receta_de_fiabilidad_evita_el_na_inventado(name):
     """El modelo llegó a declarar omega NA por una supuesta limitación de WLSMV: es falso."""
     prompt = app.TEMPLATES[name]
@@ -423,6 +422,12 @@ def test_la_receta_de_fiabilidad_evita_el_na_inventado(name):
                   "no es válido para vectores atómicos",
                   "no escribas que el paquete o el estimador no permiten calcularlos"):
         assert pieza in prompt, (name, pieza)
+
+
+@pytest.mark.parametrize("name", ["Consistencia interna", "Fiabilidad"])
+def test_la_fiabilidad_se_calcula_con_la_funcion_local(name):
+    """La receta de lavaan y psych vive ahora en consistencia_interna(), no en el texto."""
+    assert "consistencia_interna()" in app.TEMPLATES[name]
 
 
 def test_el_afc_cita_las_fuentes_de_ave_y_htmt():

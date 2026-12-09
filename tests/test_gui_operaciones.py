@@ -53,6 +53,25 @@ def window(tmp_path, monkeypatch):
     qt.processEvents()
 
 
+def test_zoom_de_salida_conserva_el_tamano_al_redibujar(window):
+    import analisisr_ui as ui
+
+    window.tabs.setCurrentWidget(window.chat_page)
+    buttons = {button.text(): button for button in window.chat_page.findChildren(ui.QPushButton)}
+    document = window.chat.document()
+    assert document.defaultFont().pointSizeF() == 11
+    window.answered("Prueba", {"answer": "Resultado inicial"})
+    result_block = document.find("Resultado inicial").block()
+    initial_height = document.documentLayout().blockBoundingRect(result_block).height()
+    buttons["A+"].click()
+    assert document.defaultFont().pointSizeF() == 12
+    assert document.documentLayout().blockBoundingRect(result_block).height() > initial_height
+    window.answered("Continuación", {"answer": "Resultado nuevo"})
+    assert document.defaultFont().pointSizeF() == 12
+    buttons["A−"].click()
+    assert document.defaultFont().pointSizeF() == 11
+
+
 @pytest.mark.parametrize("tab,action", [(1, "profile"), (2, "probe"), (3, "chat")])
 def test_operacion_no_cambia_pestana_y_permite_navegar(window, tab, action, monkeypatch):
     window.tabs.setCurrentIndex(tab)

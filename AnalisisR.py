@@ -878,6 +878,18 @@ def create_window():
             self.chat.setObjectName("ai_response")
             self.txt_chat = self.chat
             self.chat.setOpenExternalLinks(False)
+            zoom = ui.QHBoxLayout()
+            zoom.addStretch()
+            for label, description, change in (
+                ("A−", "Disminuir el tamaño de letra de la salida", self.chat.zoomOut),
+                ("A+", "Aumentar el tamaño de letra de la salida", self.chat.zoomIn),
+            ):
+                button = ui.QPushButton(label)
+                button.setAccessibleName(description)
+                button.setToolTip(description)
+                button.clicked.connect(lambda checked=False, change=change: change())
+                zoom.addWidget(button)
+            layout.addLayout(zoom)
             layout.addWidget(self.chat, 1)
             self.question = ui.PromptEdit()
             self.question.variables_requested.connect(self.insert_variables)

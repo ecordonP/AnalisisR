@@ -418,16 +418,6 @@ def test_el_registro_del_worker_fuerza_utf8(monkeypatch, tmp_path, capsys):
     assert llamadas == [{"encoding": "utf-8", "errors": "replace"}] * 2
 
 
-def test_las_firmas_de_psych_estan_declaradas():
-    """Comprobadas contra el intérprete: el modelo inventaba argumentos y gastaba bloques."""
-    for name in ("Fiabilidad", "Consistencia interna"):
-        prompt = app.TEMPLATES[name]
-        for pieza in ("psych::polychoric", "psych::fa.parallel", "max.observed.levels no existe",
-                      "max.cat", "no hay verbose", "cor igual a poly",
-                      "Tampoco existe un argumento poly"):
-            assert pieza in prompt, (name, pieza)
-
-
 def test_ninguna_plantilla_redondea_texto_sin_comprobarlo():
     for name, prompt in app.TEMPLATES.items():
         assert "argumento no numérico para una función matemática" in prompt, name

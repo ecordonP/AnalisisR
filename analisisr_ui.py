@@ -51,6 +51,7 @@ QPlainTextEdit {
 }
 QPlainTextEdit#ai_prompt { background-color: rgba(34, 197, 94, 18); }
 QTextBrowser#ai_response {
+    font-size: 11pt;
     background-color: rgba(59, 130, 246, 18);
     border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px;
 }
