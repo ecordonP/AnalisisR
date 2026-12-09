@@ -1023,7 +1023,7 @@ def create_window():
                       "puntuación": "Variable a comparar", "antes": "Medida antes", "después": "Medida después",
                       "variable_1": "Primera variable", "variable_2": "Segunda variable",
                       "respuesta": "Variable dependiente", "predictores": "Variables predictoras", "ítems": "Ítems de la escala",
-                      "filas": "Variable de filas", "columnas": "Variable de columnas",
+                      "filas": "Variable de filas", "columnas": "Variable de columnas", "capa": "Variable de capa (opcional)",
                       "covariables": "Covariables cuantitativas", "exposición": "Exposición (opcional)",
                       "predictor": "Variable independiente", "mediador": "Variable mediadora",
                       "moderador": "Variable moderadora", "agrupamiento": "Agrupación de nivel superior",
@@ -1077,7 +1077,8 @@ def create_window():
                 else:
                     widget = ui.QComboBox()
                     widget.addItem("Sin agrupar" if name == "Descriptivos" and field == "grupo" else
-                                   "Sin exposición (modelar recuentos)" if field == "exposición" else "Selecciona una variable…")
+                                   "Sin exposición (modelar recuentos)" if field == "exposición" else
+                                   "Sin capa (tabla de dos variables)" if field == "capa" else "Selecciona una variable…")
                     widget.addItems(columns)
                 widget.setObjectName(field)
                 widgets[field] = widget
@@ -1121,12 +1122,13 @@ def create_window():
                                                    "Define al menos una variable latente y pulsa "
                                                    "Añadir variable latente.")
                         return
-                    if not chosen and not (name == "Descriptivos" and field == "grupo" or field == "exposición"):
+                    if not chosen and not (name == "Descriptivos" and field == "grupo" or field in ("exposición", "capa")):
                         ui.QMessageBox.information(dialog, "Completar selección", "Selecciona: " + labels[field])
                         return
                     selections[field] = chosen
                 for first, second in (("puntuación", "grupo"), ("antes", "después"),
                                       ("variable_1", "variable_2"), ("filas", "columnas"),
+                                      ("filas", "capa"), ("columnas", "capa"),
                                       ("predictor", "mediador"), ("predictor", "moderador"),
                                       ("respuesta", "predictor"), ("respuesta", "mediador"),
                                       ("respuesta", "moderador"), ("tiempo", "evento")):
@@ -1194,6 +1196,8 @@ def create_window():
                     return
                 if name == "Descriptivos" and not selections["grupo"]:
                     text = text.replace(" por [grupo]", "")
+                if "capa" in selections and not selections["capa"]:
+                    text = text.replace(", estratificada por [capa]", "")
                 # Un corchete que no sea un campo se deja intacto: antes lanzaba KeyError
                 # dentro del slot de Qt y la consulta se quedaba vacía sin explicación.
                 text = re.sub(r"\[([^\]]+)\]",

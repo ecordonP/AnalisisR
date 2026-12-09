@@ -352,7 +352,7 @@ def test_plantillas_se_envian_con_nombres_reales_y_sin_mostrar_el_prompt(window,
                 else:
                     widget.item(index).setCheckState(ui.Qt.Checked)
         for widget in dialog.findChildren(ui.QComboBox):
-            widget.setCurrentIndex(0 if widget.objectName() == "exposición" else
+            widget.setCurrentIndex(0 if widget.objectName() in ("exposición", "capa") else
                                    3 if widget.objectName() in ("grupo", "mediador", "moderador",
                                                                 "agrupamiento") else
                                    2 if widget.objectName() in ("después", "variable_2", "columnas",
