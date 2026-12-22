@@ -815,10 +815,19 @@ def apply_missing(header: list[str], body: list[list[str]], por_variable: dict[s
     return nuevo, cambios
 
 
+def clean_variable_labels(labels, keep_empty: bool = False) -> dict[str, str]:
+    """{variable: etiqueta} con textos de una línea; con `keep_empty`, "" marca una etiqueta borrada."""
+    if not isinstance(labels, dict):
+        return {}
+    limpias = {str(k): " ".join(str(v).split())[:256] for k, v in labels.items() if isinstance(v, str)}
+    return {k: v for k, v in limpias.items() if v or keep_empty}
+
+
 def save_metadata(data_path: Path, classes: dict[str, str],
                   value_labels: dict[str, dict[str, str]] | None = None,
                   missing_values: dict[str, list[str]] | None = None,
-                  global_missing: list[str] | None = None) -> Path:
+                  global_missing: list[str] | None = None,
+                  variable_labels: dict[str, str] | None = None) -> Path:
     """Guarda junto a los datos los niveles de medida declarados por el usuario.
 
     El sidecar viaja con el archivo y `phase1_profile` lo aplica al reimportarlo, así
@@ -839,6 +848,8 @@ def save_metadata(data_path: Path, classes: dict[str, str],
         contenido["missing_values"] = clean_missing_map(missing_values)
     if global_missing is not None:
         contenido["global_missing"] = clean_missing(global_missing, " globales")
+    if variable_labels is not None:
+        contenido["variable_labels"] = clean_variable_labels(variable_labels, keep_empty=True)
     destino.write_text(json.dumps(contenido, ensure_ascii=False, indent=2), encoding="utf-8")
     return destino
 

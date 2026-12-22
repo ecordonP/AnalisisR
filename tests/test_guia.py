@@ -41,7 +41,7 @@ def test_la_guia_documenta_todas_las_plantillas_en_su_orden():
 
     page = (app.ROOT / "assets" / "guia.html").read_text(encoding="utf-8")
     seccion = page.split("<h3>Plantillas con procedimientos e interpretación</h3>", 1)[1].split("</ul>", 1)[0]
-    documentadas = re.findall(r"<li><b>([^:<]+):</b>", seccion)
+    documentadas = re.findall(r"<li[^>]*><b>([^:<]+):</b>", seccion)
     assert documentadas == list(app.TEMPLATES)
 
 

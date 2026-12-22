@@ -8,6 +8,7 @@ from __future__ import annotations
 import csv
 import io
 import itertools
+import html
 import json
 import time as _time
 import re
@@ -45,6 +46,20 @@ TEMAS_MAX = PROMPTS["temas_max"]
 LLAMADAS = PROMPTS.get("llamadas", {})
 CAMPOS_VECTOR = {"variables", "predictores", "ítems", "covariables", "medidas", "evaluaciones", "orden",
                  "pruebas_multivariantes", "pruebas_univariantes"}
+
+
+VERSION_R = 'cat("\\nVersión de R:", R.version.string, "\\n")'
+
+
+def descripciones_plantillas() -> dict[str, str]:
+    """Descripción de cada plantilla tomada de su entrada en la guía, que los tests mantienen al día."""
+    try:
+        guia = (ROOT / "assets" / "guia.html").read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    seccion = guia.split("<h3>Plantillas con procedimientos e interpretación</h3>", 1)[-1].split("</ul>", 1)[0]
+    limpia = lambda t: " ".join(html.unescape(re.sub(r"<[^>]+>", "", t)).split())
+    return {n: limpia(d) for n, d in re.findall(r"<li[^>]*><b>([^:<]+):</b>(.*?)</li>", seccion, re.S)}
 
 
 def llamada_inicial(plantilla: str, selections: dict) -> str | None:
@@ -156,6 +171,15 @@ def prepare_data(request: dict, folder: Path) -> dict:
         writer = csv.writer(stream)
         writer.writerow(selected)
         writer.writerows([[row[i] for i in indices] for row in rows])
+    # Etiquetas de variable: las del archivo, encima las guardadas y encima las pedidas; "" borra una.
+    del_archivo = engine.clean_variable_labels((codebook or {}).get("variable_labels"))
+    decididas = engine.clean_variable_labels(guardados.get("variable_labels"), keep_empty=True)
+    if "variable_labels" in request:
+        decididas = {**decididas, **engine.clean_variable_labels(request["variable_labels"], keep_empty=True)}
+    # Solo se guarda lo que difiere del archivo: un vacío únicamente cuando borra una etiqueta suya.
+    decididas = {c: v for c, v in decididas.items() if v != del_archivo.get(c, "")}
+    rotulos = {c: v for c, v in {**del_archivo, **decididas}.items() if v and c in selected}
+    codebook = {**(codebook or {}), "variable_labels": rotulos}
     profile = engine.phase1_profile(data, folder, overrides=classes)
     profile.update(source_file=str(source), codebook=codebook,
                    recoding=recoding, collapsing=collapsing, binarizing=binarizing)
@@ -174,9 +198,10 @@ def prepare_data(request: dict, folder: Path) -> dict:
                    global_missing=global_missing, missing_applied=missing_applied)
     # Tipos, etiquetas y valores perdidos declarados se conservan junto a los datos.
     if (request.get("classes") or "value_labels" in request or "missing_values" in request
-            or "global_missing" in request):
+            or "global_missing" in request or "variable_labels" in request):
         try:
-            profile["metadata_file"] = str(engine.save_metadata(source, classes, labels, missing, global_missing))
+            profile["metadata_file"] = str(engine.save_metadata(source, classes, labels, missing, global_missing,
+                                                                decididas))
         except OSError as exc:
             profile["metadata_error"] = f"No se pudieron guardar los metadatos: {exc}"
     write_json(folder / "profile.json", profile)
@@ -431,7 +456,8 @@ def converse(request: dict, folder: Path, backend=None) -> dict:
         if attempt == 1 and request.get("r_inicial") and enabled and profile and rs:
             # El cálculo de la plantilla no necesita al modelo: se ejecuta ya y el modelo interpreta.
             engine.log("PASO: Calculando directamente en R las tablas de la plantilla")
-            response = "```r\n" + request["r_inicial"] + "\n```"
+            # La versión real de R, para que la referencia no lleve un año inventado.
+            response = "```r\n" + request["r_inicial"] + "\n" + VERSION_R + "\n```"
         else:
             response = engine.strip_think(backend.chat(system, "\n\n".join(context)))
         if attempt == 1 and getattr(backend, "rb", 0) == MANUAL_REASONING_BUDGET:
@@ -669,6 +695,9 @@ def create_window():
             self.load_endpoint()
             self.statusBar().showMessage(f"Sesión local: {self.folder}")
             self.update_r_state()
+            # Con R listo, el primer paso útil es cargar datos; sin R se queda en Entorno R.
+            if self.r_ready:
+                self.tabs.setCurrentWidget(self.data_page)
 
         def build_environment(self):
             page = ui.QWidget()
@@ -776,6 +805,9 @@ def create_window():
             # La columna de etiquetas va al final: el resto del código accede por posición.
             self.table = ui._table(["Usar / Variable", "Tipo", "Ausentes", "Media", "DE", "Etiquetas de valores",
                                    "Etiqueta de la variable", "Valores perdidos"])
+            # Solo la etiqueta de la variable es editable: el resto de celdas lo impide con sus banderas.
+            self.table.setEditTriggers(ui.QAbstractItemView.DoubleClicked | ui.QAbstractItemView.EditKeyPressed
+                                       | ui.QAbstractItemView.AnyKeyPressed)
             self.preview = ui._table([])
             self.views = ui.QTabWidget()
             self.views.setObjectName("data_views")
@@ -906,6 +938,16 @@ def create_window():
             templates.addWidget(use_template)
             templates.addStretch()
             layout.addLayout(templates)
+            # Qué hace la plantilla elegida, con enlace a su entrada de la guía.
+            self.template_hint = ui.QLabel()
+            self.template_hint.setObjectName("template_hint")
+            self.template_hint.setWordWrap(True)
+            self.template_hint.setTextFormat(ui.Qt.RichText)
+            self.template_hint.linkActivated.connect(lambda _: self.open_help())
+            self.template_hint.hide()
+            self.descripciones = descripciones_plantillas()
+            self.templates.currentTextChanged.connect(self.show_template_hint)
+            layout.addWidget(self.template_hint)
             layout.addWidget(self.question)
             self.run_r = ui.QCheckBox("Ejecutar el R generado en este equipo")
             self.run_r.setChecked(True)
@@ -1365,6 +1407,14 @@ def create_window():
                                 f"<h3>AnalizaR Desktop {VERSION}</h3>"
                                 "<p>Desarrollado por Eulogio Cordón 2026.</p>")
 
+        def show_template_hint(self, name):
+            texto = self.descripciones.get(name)
+            self.template_hint.setVisible(bool(texto))
+            if texto:
+                # shortcut: abre la guía por el principio, porque Windows descarta el #ancla de un
+                # archivo local al pasarlo al navegador; servir la guía por HTTP local si hiciera falta.
+                self.template_hint.setText(f"{html.escape(texto)} <a href='guia'>Ver en la guía</a>")
+
         def open_help(self):
             path = ROOT / "assets" / "guia.html"
             if not path.is_file():
@@ -1461,7 +1511,7 @@ def create_window():
                 self.table.setCellWidget(row, 5, editar)
                 rotulo = ((profile.get("codebook") or {}).get("variable_labels") or {}).get(column["column"])
                 rotulo = ui.QTableWidgetItem(rotulo if isinstance(rotulo, str) else "")
-                rotulo.setFlags(rotulo.flags() & ~ui.Qt.ItemIsEditable)
+                rotulo.setToolTip("Doble clic para escribir o cambiar la etiqueta; vacía la quita.")
                 self.table.setItem(row, 6, rotulo)
                 perdidos = ui.QPushButton()
                 perdidos.setObjectName("missing_" + column["column"])
@@ -1658,7 +1708,10 @@ def create_window():
             if not keep:
                 raise ValueError("Selecciona al menos una variable.")
             request = {"data": self.data.text(), "keep": keep, "classes": classes,
-                       "recode": self.recode.toPlainText(), "collapse": self.collapse.value()}
+                       "recode": self.recode.toPlainText(), "collapse": self.collapse.value(),
+                       # La tabla entera: una celda vaciada borra también la etiqueta del archivo.
+                       "variable_labels": {self.table.item(row, 0).text(): self.table.item(row, 6).text().strip()
+                                           for row in range(self.table.rowCount())}}
             # Sin etiquetas la petición queda igual que antes: las sesiones antiguas siguen valiendo.
             if self.value_labels:
                 request["value_labels"] = {k: dict(v) for k, v in sorted(self.value_labels.items())}

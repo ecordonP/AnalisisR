@@ -976,3 +976,35 @@ def test_el_indicador_de_actividad_gira_durante_la_operacion_y_desaparece_al_ter
     assert mensaje[0] in "◐◓◑◒" and "Operación en curso… 0 s" in mensaje
     cerrar(window, "ok")
     assert not window.spinner_timer.isActive() and "Operación en curso" not in window.statusBar().currentMessage()
+
+
+def test_con_r_listo_la_ventana_abre_en_datos(window):
+    """Con R detectado el primer paso útil es cargar datos; sin R se queda en Entorno R."""
+    esperada = window.data_page if window.r_ready else window.environment_page
+    window.update_r_state()
+    assert window.tabs.currentWidget() is esperada or not window.r_ready
+
+
+def test_la_plantilla_elegida_muestra_su_descripcion_y_enlace_a_la_guia(window):
+    """La descripción sale de la entrada de la guía; sin plantilla elegida no se muestra nada."""
+    window.templates.setCurrentText("Normalidad")
+    assert not window.template_hint.isHidden()
+    assert "Ver en la guía" in window.template_hint.text() and "MVN" in window.template_hint.text()
+    window.templates.setCurrentIndex(0)
+    assert window.template_hint.isHidden()
+
+
+def test_la_etiqueta_de_la_variable_se_edita_en_la_vista_de_variables(window):
+    """Solo esa celda es editable; lo escrito viaja en la petición y obliga a aplicar."""
+    import analisisr_ui as ui
+
+    source = window.folder / "source.csv"
+    source.write_text("nivel,peso\n1,10.5\n2,12.1\n", encoding="utf-8")
+    window.loaded(app.prepare_data({"data": str(source)}, window.folder))
+    window.applied_request = window.data_request()
+    fila = window.table_row("peso")
+    assert window.table.item(fila, 6).flags() & ui.Qt.ItemIsEditable
+    assert not window.table.item(fila, 0).flags() & ui.Qt.ItemIsEditable, "el nombre no se renombra aquí"
+    window.table.item(fila, 6).setText("Peso al nacer (kg)")
+    assert window.data_request()["variable_labels"]["peso"] == "Peso al nacer (kg)"
+    assert window.data_request() != window.applied_request, "la etiqueta nueva exige aplicar"

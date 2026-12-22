@@ -292,6 +292,7 @@ def test_normalidad_se_calcula_entera_en_r_antes_del_modelo(tmp_path):
     assert "| Mardia Skewness |" in salida and "| Mardia Kurtosis |" in salida
     assert "| Shapiro-Wilk | b |" in salida and "se rechaza la normalidad" in salida
     assert "Curtosis bruta (3 en la normal)" in salida and not backend.respuestas
+    assert "Versión de R: R version 4." in salida, "la referencia a R necesita la versión real"
 
 
 def test_un_sav_con_juego_de_caracteres_no_admitido_se_lee_forzandolo(tmp_path):
@@ -352,3 +353,23 @@ def test_la_diferencia_de_medias_muestra_los_grupos_con_sus_etiquetas(tmp_path):
     assert ok, salida
     assert "| Hombre | 30 |" in salida and "| Mujer | 30 |" in salida
     assert "Grupo 1 = Hombre y grupo 2 = Mujer" in salida and "t de Welch" in salida
+
+
+def test_las_etiquetas_de_variable_se_editan_se_guardan_y_se_borran(tmp_path):
+    """La etiqueta escrita en Datos llega al perfil y al diccionario, se conserva al reabrir y "" la quita."""
+    source = tmp_path / "d.csv"
+    source.write_text("peso,edad\n70,30\n80,41\n", encoding="utf-8")
+    original = source.read_bytes()
+
+    def preparar(**extra):
+        folder = tmp_path / f"op{len(list(tmp_path.glob('op*')))}"
+        folder.mkdir()
+        return app.prepare_data({"data": str(source), **extra}, folder)
+
+    p = preparar(variable_labels={"peso": "Peso en kg", "edad": ""})
+    assert p["codebook"]["variable_labels"] == {"peso": "Peso en kg"}
+    assert "«Peso en kg»" in engine.dictionary_text(p)
+    assert preparar()["codebook"]["variable_labels"] == {"peso": "Peso en kg"}, "se recupera de los metadatos"
+    assert preparar(variable_labels={"peso": ""})["codebook"]["variable_labels"] == {}
+    assert preparar()["codebook"]["variable_labels"] == {}, "el borrado también se guarda"
+    assert source.read_bytes() == original
