@@ -317,5 +317,38 @@ def test_un_sav_con_juego_de_caracteres_no_admitido_se_lee_forzandolo(tmp_path):
     folder = tmp_path / "op"
     folder.mkdir()
     profile = app.prepare_data({"data": str(sav)}, folder)
-    assert profile["n_rows"] == 3 and profile["encoding_forced"] == "CP1252"
+    # haven 2.6.1 ya lee esa página de códigos sin error; las versiones anteriores necesitan forzarla.
+    assert profile["n_rows"] == 3 and profile.get("encoding_forced") in (None, "CP1252")
     assert profile["value_labels"]["sexo"] == {"0": "Hombre", "1": "Mujer"}
+
+
+def test_el_diccionario_avisa_de_las_etiquetas_editadas_sin_exponerlas_en_esquema():
+    """Las etiquetas puestas en la aplicación llegan al modelo; en esquema solo se dice que existen."""
+    prof = {"n_rows": 4, "n_cols": 1, "id_columns": [], "value_labels": {"sexo": {"0": "Hombre", "1": "Mujer"}},
+            "columns": [{"column": "sexo", "class": "binary", "n_distinct": 2, "pct_missing": 0.0}]}
+    assert "vals={0=Hombre, 1=Mujer}" in engine.dictionary_text(prof, "stats")
+    esquema = engine.dictionary_text(prof, "schema")
+    assert "con etiquetas de valor" in esquema and "Hombre" not in esquema
+    assert ".factor_rotulado" in app.SYSTEM
+
+
+def test_la_diferencia_de_medias_muestra_los_grupos_con_sus_etiquetas(tmp_path):
+    """sexo 0/1 con etiquetas Hombre/Mujer: las tablas nombran los grupos por la etiqueta, no por el código."""
+    import random
+
+    random.seed(4)
+    source = tmp_path / "d.csv"
+    source.write_text("sexo,salario\n" + "\n".join(f"{s},{random.gauss(1800 + 150 * s, 300):.0f}"
+                                                  for s in [0, 1] * 30) + "\n", encoding="utf-8")
+    folder = tmp_path / "op"
+    folder.mkdir()
+    profile = app.prepare_data({"data": str(source), "classes": {"sexo": "binary"},
+                                "value_labels": {"sexo": {"0": "Hombre", "1": "Mujer"}}}, folder)
+    llamada = app.llamada_inicial("Diferencia entre medias", {"puntuación": ["salario"], "grupo": ["sexo"]})
+    assert llamada == 'diferencia_medias("salario", "sexo")'
+    ok, salida = engine.chat_run_r(llamada, profile, engine.find_rscript(), timeout=120)
+    if not engine.find_rscript():
+        pytest.skip("sin Rscript")
+    assert ok, salida
+    assert "| Hombre | 30 |" in salida and "| Mujer | 30 |" in salida
+    assert "Grupo 1 = Hombre y grupo 2 = Mujer" in salida and "t de Welch" in salida

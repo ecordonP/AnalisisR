@@ -100,7 +100,7 @@ lists go stale when the user updates a package; this does not. The prose guides 
 `GUIAS_API` carry only the gotchas a signature cannot show, and are injected for
 hand-written queries (templates already embed their own).
 
-**The chat/R loop** (`converse`, `AnalisisR.py:580`) is the core of the app: the model gets
+**The chat/R loop** (`converse` in `AnalisisR.py`) is the core of the app: the model gets
 the dictionary **without rows**, may propose R blocks, and each block is syntax-checked
 locally (`engine.r_parse_check`) before running. Hard caps live inline: 6 R attempts,
 3 help rounds, 3 consecutive syntax errors, last 20 history turns. Each R block starts a
@@ -114,6 +114,18 @@ multi-select list, the distinctness pairs or the per-template minimum when they 
 must contain no `"` and no brackets other than the placeholders — `tests/test_gui_operaciones.py`
 asserts the generated query has neither. `tests/test_guia.py` requires `assets/guia.html` to
 document every template in the same order.
+
+**Most templates compute in R before the model is asked.** `r_ayudantes` in `prompts.json`
+holds R functions (`normalidad`, `regresion_ordinal`, `tablas_contingencia`, …) defined in
+every chat R preamble (`engine.chat_r_script`), next to `r_descriptivos` and
+`r_correlaciones`. `llamadas` maps a template to its call, e.g.
+`normalidad({variables}, {pruebas_multivariantes}, {pruebas_univariantes})`;
+`llamada_inicial` fills it from the form (fields in `CAMPOS_VECTOR` become `c(...)`, an
+empty single field `NULL`) and the request carries it as `r_inicial`, which `converse` runs
+as the first block without calling the endpoint — the model only interprets. Helpers compute
+with the declared default and ask for confirmation at the end; they stop only when the model
+does not fit the data or a package is missing. Adding a helper is a procedure shared with the
+Rust port: see `../AnalizaR-rs/pendiente.md` («Procedimiento para añadir un ayudante»).
 
 **Consent is a data path, not a checkbox.** R output only reaches the endpoint when the
 request carries `share_output`; the syntax diagnostic is exempt because it contains no

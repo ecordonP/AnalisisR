@@ -913,7 +913,8 @@ def dictionary_text(prof: dict, exposure: str = "stats",
              + f" | exposición: {EXPOSURE_LABELS.get(exposure, exposure)}"]
     cb = prof.get("codebook") or {}
     vlab = cb.get("variable_labels") or {}
-    vval = cb.get("value_labels") or {}
+    # Las etiquetas editadas en la aplicación mandan sobre las del archivo.
+    vval = {**(cb.get("value_labels") or {}), **(prof.get("value_labels") or {})}
     for p in prof["columns"][:max_cols]:
         bits = [p["class"]]
         if ok("n_distinct") and p.get("n_distinct") is not None:
@@ -942,6 +943,9 @@ def dictionary_text(prof: dict, exposure: str = "stats",
             pares = ", ".join(f"{k}={str(v)[:22]}" for k, v in sorted(codigos.items(),
                                                                      key=lambda kv: str(kv[0])))
             bits.append(f"vals={{{pares}}}")
+        elif isinstance(codigos, dict) and codigos:
+            # Sin el texto, que el nivel de exposición no deja salir: basta saber que existen en R.
+            bits.append("con etiquetas de valor")
         lines.append(f"  {p['column']}: " + ", ".join(bits))
     return "\n".join(lines)
 
