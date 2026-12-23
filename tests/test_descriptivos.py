@@ -373,3 +373,42 @@ def test_las_etiquetas_de_variable_se_editan_se_guardan_y_se_borran(tmp_path):
     assert preparar(variable_labels={"peso": ""})["codebook"]["variable_labels"] == {}
     assert preparar()["codebook"]["variable_labels"] == {}, "el borrado también se guarda"
     assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize("plantilla, campos, esperado", [
+    ("ANOVA", {"puntuación": ["y"], "grupo": ["g"]}, ["| Terapia larga − Control |", "ANOVA de Welch", "ω² (modelo clásico)"]),
+    ("Antes y después", {"antes": ["pre"], "después": ["post"]}, ["Cambio (post − pre)", "Hodges–Lehmann", "Contraste de signos"]),
+    ("Mediación", {"predictor": ["x"], "mediador": ["m"], "respuesta": ["r"]}, ["| indirecto ab |", "Modelo saturado (0 gl)"]),
+    ("Moderación", {"predictor": ["x"], "moderador": ["g"], "respuesta": ["y"]}, ["Pendiente de x en cada nivel de g", "| Terapia breve |"]),
+])
+def test_anova_antes_despues_mediacion_y_moderacion_se_calculan_en_r(tmp_path, plantilla, campos, esperado):
+    """Las cuatro plantillas que dependían del modelo para calcular ahora corren su función local primero."""
+    if engine.run_process([engine.find_rscript(), "-e", "quit(status = !all(sapply(c('car', 'rstatix', 'emmeans', "
+                           "'lavaan', 'lmtest', 'sandwich', 'effectsize'), requireNamespace, quietly = TRUE)))"], 60)[2]:
+        pytest.skip("faltan paquetes de R")
+    import random
+
+    random.seed(3)
+    filas = []
+    for i in range(90):
+        g = i % 3 + 1
+        x = random.gauss(50, 10)
+        m = 0.5 * x + random.gauss(0, 5)
+        pre = random.gauss(20, 5)
+        filas.append(f"{g},{x:.3f},{m:.3f},{0.3 * m + 0.1 * x + random.gauss(0, 5):.3f},"
+                     f"{10 + 3 * g + random.gauss(0, 2 * g):.3f},{pre:.3f},{pre + random.gauss(2, 3):.3f}")
+    source = tmp_path / "d.csv"
+    source.write_text("g,x,m,r,y,pre,post\n" + "\n".join(filas) + "\n", encoding="utf-8")
+    folder = tmp_path / "op"
+    folder.mkdir()
+    profile = app.prepare_data({"data": str(source), "classes": {"g": "nominal"},
+                                "value_labels": {"g": {"1": "Control", "2": "Terapia breve", "3": "Terapia larga"}}}, folder)
+    llamada = app.llamada_inicial(plantilla, campos)
+    backend = FalsoEndpoint("Interpretación.")
+    app.converse({"ask": "x", "plantilla": plantilla, "r_inicial": llamada, "profile": profile, "run_r": True,
+                  "share_output": True, "packages": [{"package": "stats", "installed": True}]}, folder, backend)
+    salida = (folder / "salida_1.txt").read_text(encoding="utf-8")
+    assert "Error en " not in salida and not backend.respuestas, salida[-1500:]
+    for texto in esperado:
+        assert texto in salida, texto
+    assert "| Variable | Variable |" not in salida and "| Variable | Elemento |" not in salida, "columna de nombres de fila sobrante"
