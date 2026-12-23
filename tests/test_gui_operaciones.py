@@ -399,16 +399,10 @@ def test_plantillas_se_muestran_en_orden_alfabetico(window):
     ("Análisis clúster", "variables", [0], "al menos 2"),
     ("Análisis factorial exploratorio", "variables", [0, 1], "al menos 3"),
     ("Consistencia interna", "ítems", [0], "al menos dos"),
-    ("Análisis discriminante", "predictores", [0, 1], "no puede ser también predictora"),
-    ("Regresión logística", "predictores", [0, 1], "no puede ser también predictora"),
-    ("Regresión ordinal", "predictores", [0, 1], "no puede ser también predictora"),
-    ("Regresión multinomial", "predictores", [0, 1], "no puede ser también predictora"),
-    ("Regresión para recuentos", "predictores", [0, 1], "no puede ser también predictora"),
     ("Acuerdo entre evaluaciones", "evaluaciones", [0], "al menos 2"),
     ("ANOVA de medidas repetidas", "medidas", [1], "al menos 2"),
     ("Ausentes e imputación múltiple", "variables", [0], "al menos 2"),
     ("Correlación", "variables", [0], "al menos 2"),
-    ("Modelo multinivel", "predictores", [0, 1], "no puede ser también predictora"),
 ])
 def test_nuevas_plantillas_validan_seleccion(window, monkeypatch, name, field, selection, message):
     import analisisr_ui as ui
@@ -440,6 +434,34 @@ def test_nuevas_plantillas_validan_seleccion(window, monkeypatch, name, field, s
     window.use_template()
     assert message in warnings[0]
     assert not window.question.toPlainText() and window.proc is None
+
+
+@pytest.mark.parametrize("name", ["Regresión", "Análisis discriminante", "Regresión logística", "Regresión ordinal",
+                                  "Regresión multinomial", "Regresión para recuentos", "Modelo multinivel"])
+def test_la_variable_dependiente_no_se_ofrece_como_predictora(window, monkeypatch, name):
+    import analisisr_ui as ui
+
+    source = window.folder / "source.csv"
+    source.write_text("x,y,z\n1,2,3\n2,3,4\n", encoding="utf-8")
+    window.loaded(app.prepare_data({"data": str(source)}, window.folder))
+    window.applied_request = window.data_request()
+    estado = []
+
+    def choose(dialog):
+        predictores = dialog.findChild(ui.QListWidget, "predictores")
+        respuesta = dialog.findChild(ui.QComboBox, "respuesta")
+        activa = lambda i: bool(predictores.item(i).flags() & ui.Qt.ItemIsEnabled)
+        predictores.item(0).setSelected(True)
+        respuesta.setCurrentIndex(1)
+        estado.append((activa(0), predictores.item(0).isSelected(), activa(1)))
+        respuesta.setCurrentIndex(2)
+        estado.append((activa(0), activa(1)))
+        return 0
+
+    monkeypatch.setattr(ui.QDialog, "exec", choose)
+    window.templates.setCurrentText(name)
+    window.use_template()
+    assert estado == [(False, False, True), (True, False)]
 
 
 @pytest.mark.parametrize("selection,message", [([], "Covariables"), ([0], "distintas"), ([1], "distintas")])

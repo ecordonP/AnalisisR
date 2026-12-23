@@ -45,7 +45,7 @@ TEMAS_MAX = PROMPTS["temas_max"]
 # modelo, que solo interpreta. Ahorra una consulta entera y el riesgo de escribirla mal.
 LLAMADAS = PROMPTS.get("llamadas", {})
 CAMPOS_VECTOR = {"variables", "predictores", "ítems", "covariables", "medidas", "evaluaciones", "orden",
-                 "pruebas_multivariantes", "pruebas_univariantes"}
+                 "pruebas_multivariantes", "pruebas_univariantes", "adicionales"}
 
 
 VERSION_R = 'cat("\\nVersión de R:", R.version.string, "\\n")'
@@ -1060,6 +1060,7 @@ def create_window():
                 "pruebas_univariantes": ["Shapiro-Wilk (SW)", "Shapiro-Francia (SF)",
                                          "Anderson-Darling (AD)", "Cramér-von Mises (CVM)",
                                          "Lilliefors (Lillie)"],
+                "adicionales": ["Análisis de dominancia", "Test de supresión"],
             }
             labels = {"variables": "Variables del análisis", "grupo": "Variable de agrupación",
                       "puntuación": "Variable a comparar", "antes": "Medida antes", "después": "Medida después",
@@ -1075,7 +1076,8 @@ def create_window():
                       "pruebas_multivariantes": "Pruebas multivariantes",
                       "pruebas_univariantes": "Pruebas univariantes",
                       "referencia": "Categoría de referencia de la respuesta",
-                      "orden": "Orden de las categorías, de menor a mayor"}
+                      "orden": "Orden de las categorías, de menor a mayor",
+                      "adicionales": "Análisis adicionales (opcionales)"}
 
             def categorias(columna):
                 """Categorías conocidas en el perfil: niveles nominales o categorías ordinales."""
@@ -1144,6 +1146,20 @@ def create_window():
                     if "orden" in widgets:
                         widgets["orden"].setText(", ".join(cats))
                 widgets["respuesta"].currentIndexChanged.connect(respuesta_elegida)
+            # La variable dependiente no se ofrece como predictora.
+            if "respuesta" in widgets and "predictores" in widgets:
+                def excluir_respuesta(_):
+                    respuesta = widgets["respuesta"]
+                    elegida = respuesta.currentText() if respuesta.currentIndex() > 0 else None
+                    lista = widgets["predictores"]
+                    for i in range(lista.count()):
+                        item = lista.item(i)
+                        fuera = item.text() == elegida
+                        item.setFlags(item.flags() & ~ui.Qt.ItemIsEnabled if fuera
+                                      else item.flags() | ui.Qt.ItemIsEnabled)
+                        if fuera:
+                            item.setSelected(False)
+                widgets["respuesta"].currentIndexChanged.connect(excluir_respuesta)
             buttons = ui.QDialogButtonBox(ui.QDialogButtonBox.Ok | ui.QDialogButtonBox.Cancel)
             buttons.button(ui.QDialogButtonBox.Ok).setText("Ejecutar análisis")
             selections = {}
@@ -1164,7 +1180,7 @@ def create_window():
                                                    "Define al menos una variable latente y pulsa "
                                                    "Añadir variable latente.")
                         return
-                    if not chosen and not (name == "Descriptivos" and field == "grupo" or field in ("exposición", "capa")):
+                    if not chosen and not (name == "Descriptivos" and field == "grupo" or field in ("exposición", "capa", "adicionales")):
                         ui.QMessageBox.information(dialog, "Completar selección", "Selecciona: " + labels[field])
                         return
                     selections[field] = chosen
@@ -1240,6 +1256,8 @@ def create_window():
                     text = text.replace(" por [grupo]", "")
                 if "capa" in selections and not selections["capa"]:
                     text = text.replace(", estratificada por [capa]", "")
+                if "adicionales" in selections and not selections["adicionales"]:
+                    text = re.sub(r" Análisis adicionales elegidos por el usuario: \[adicionales\][^.]*\.", "", text)
                 # Un corchete que no sea un campo se deja intacto: antes lanzaba KeyError
                 # dentro del slot de Qt y la consulta se quedaba vacía sin explicación.
                 text = re.sub(r"\[([^\]]+)\]",

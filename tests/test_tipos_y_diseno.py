@@ -138,7 +138,7 @@ def test_ningun_prompt_usa_corchetes_fuera_de_sus_campos():
                           "puntuación", "antes", "después", "variable_1", "variable_2",
                           "filas", "columnas", "capa", "exposición", "predictor", "mediador",
                           "moderador", "tiempo", "evento", "referencia", "orden",
-                          "pruebas_multivariantes", "pruebas_univariantes"}, (name, campos)
+                          "pruebas_multivariantes", "pruebas_univariantes", "adicionales"}, (name, campos)
 
 
 @pytest.fixture
